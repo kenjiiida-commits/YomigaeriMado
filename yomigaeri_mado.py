@@ -15,6 +15,10 @@ Ubuntu の再インストール後に、前のアプリをまとめて入れ直�
      個人データ（Mozc 辞書・フォントなど）のバックアップと復元
   9. PPA・外部の入手先（Chrome など）の登録も書き出して戻す
  10. かんたん復元：アプリ → 設定とデータ → 仕上げ を画面の案内どおりに進める
+ 11. 書き出しの世代管理（過去の何回分かを残す）と、書き出せていないときの通知
+ 12. お試しモード（何も変えずに、戻すと何が起きるかを確認）
+ 13. 新しい Ubuntu への引っ越し対応（入手先の版の名前を直し、使えないものを知らせる）
+ 14. Snap / Flatpak のアプリごとのデータの保存と、前回の書き出しとの違いの表示
 
 コマンドで使う場合:
   yomigaeri-mado --export フォルダ   リストと復元スクリプトを書き出す（画面なし）
@@ -41,7 +45,7 @@ import tarfile
 import tempfile
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -54,6 +58,9 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 SYSTEMD_DIR = os.path.expanduser("~/.config/systemd/user")
 UNIT = "yomigaeri-mado-export"
 RESTORE_SCRIPT = "よみがえり.sh"
+ARCHIVE_DIR = "過去の書き出し"
+DEFAULT_KEEP = 5          # 残す世代数
+DEFAULT_NOTIFY_DAYS = 7   # この日数書き出せていなければ通知
 
 KIND_LABEL = {
     "snap": "Snap",
@@ -281,6 +288,17 @@ def os_name():
     except Exception:
         pass
     return "不明"
+
+
+def os_codename():
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VERSION_CODENAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except Exception:
+        pass
+    return ""
 
 
 def collect_items():
@@ -541,13 +559,18 @@ def export_extras(list_path, with_data=True):
     walls = wallpaper_files(groups) if with_data else []
     if walls:
         data.append((WALLPAPER_LABEL, walls))
+    if with_data:
+        chosen = set(load_config().get("app_data", []))
+        for key, label, rels, _size in app_data_candidates():
+            if key in chosen:
+                data.append(("アプリのデータ：" + label, rels))
     index = []
     if data:
         tmp = data_path + ".tmp"
         with tarfile.open(tmp, "w:gz") as tar:
             for label, rels in data:
                 for rel in rels:
-                    tar.add(os.path.join(home, rel), arcname=rel)
+                    add_app_data(tar, rel, home)
                 index.append({"label": label, "paths": rels})
         os.replace(tmp, data_path)
     elif os.path.exists(data_path):
@@ -576,13 +599,281 @@ def restore_data(data_path, labels, index):
         members = [m for m in tar.getmembers()
                    if any(m.name == p or m.name.startswith(p.rstrip("/") + "/")
                           for p in want)]
+        skipped = set()
         for m in members:
+            target_home = home
+            name = m.name
+            mm = re.match(r"(snap/[^/]+)/current(/.*)?$", name)
+            if mm:
+                # Snap の current は、今の版のフォルダに戻す
+                cur = os.path.join(home, mm.group(1), "current")
+                if not os.path.exists(cur):
+                    skipped.add(mm.group(1).split("/")[1])
+                    continue
+                real = os.path.realpath(cur)
+                if not mm.group(2):
+                    continue
+                m.name = mm.group(2).lstrip("/")
+                target_home = real
             try:
-                tar.extract(m, home, filter="data")
+                tar.extract(m, target_home, filter="data")
             except TypeError:      # 古い Python
-                tar.extract(m, home)
+                tar.extract(m, target_home)
             n += 1
+    restore_data.skipped = sorted(skipped)
     return n
+
+
+# ------------------------------------------------ 新しい Ubuntu への引っ越し
+def migrate_repo(r, old, new):
+    """入手先の登録に書かれた古い版の名前（例: noble）を、今の版の名前に直す。"""
+    if not old or not new or old == new or not r.get("content"):
+        return r
+    r = dict(r)
+    r["content"] = re.sub(rf"\b{re.escape(old)}\b", new, r["content"])
+    return r
+
+
+def repo_sources(content):
+    """登録ファイルから [(URL, 版の名前)] を取り出す（1行形式と deb822 形式）。"""
+    out = []
+    for line in content.splitlines():
+        m = re.match(r"\s*deb\s+(?:\[[^\]]*\]\s+)?(\S+)\s+(\S+)", line)
+        if m:
+            out.append((m.group(1), m.group(2)))
+    uris = re.findall(r"^URIs:\s*(.+)$", content, re.M)
+    suites = re.findall(r"^Suites:\s*(.+)$", content, re.M)
+    for u, su in zip(uris, suites):
+        for uu in u.split():
+            for ss in su.split():
+                out.append((uu, ss))
+    return out
+
+
+def check_repo(r, timeout=8):
+    """入手先がこの版の Ubuntu で使えるか、ネットで確かめる。
+    (True=使える / False=使えない / None=確かめられなかった, 理由)"""
+    import urllib.request
+    srcs = repo_sources(r.get("content", ""))
+    if not srcs:
+        return True, ""
+    for uri, suite in srcs:
+        if suite.endswith("/"):        # フラット形式
+            url = uri.rstrip("/") + "/" + suite + "Release"
+        else:
+            url = uri.rstrip("/") + f"/dists/{suite}/Release"
+        try:
+            req = urllib.request.Request(url, method="HEAD",
+                                         headers={"User-Agent": "yomigaeri-mado"})
+            urllib.request.urlopen(req, timeout=timeout)
+        except Exception as e:
+            code = getattr(e, "code", None)
+            if code == 404:
+                return False, f"この版（{suite}）向けがまだありません"
+            return None, "確かめられませんでした"
+    return True, ""
+
+
+# ------------------------------------------------ アプリごとのデータ
+# パスワードなどが入っているので保存しないアプリ
+APPDATA_FORBIDDEN = ("firefox", "chromium", "brave", "opera", "vivaldi",
+                     "org.mozilla.firefox", "com.google.Chrome",
+                     "org.chromium.Chromium", "com.brave.Browser",
+                     "com.opera.Opera", "com.vivaldi.Vivaldi",
+                     "com.microsoft.Edge", "microsoft-edge")
+APPDATA_CAUTION = ("thunderbird", "org.mozilla.Thunderbird", "discord",
+                   "com.discordapp.Discord", "telegram-desktop",
+                   "org.telegram.desktop", "slack", "com.slack.Slack")
+
+
+def app_data_candidates():
+    """データのある Snap / Flatpak アプリ: [(キー, 表示名, 相対パス一覧, 大きさ)]"""
+    home = os.path.expanduser("~")
+    out = []
+    snapdir = os.path.join(home, "snap")
+    if os.path.isdir(snapdir):
+        for name in sorted(os.listdir(snapdir)):
+            if name in APPDATA_FORBIDDEN or name in SNAP_SKIP_NAMES:
+                continue
+            base = os.path.join(snapdir, name)
+            rels = []
+            if os.path.isdir(os.path.join(base, "current")):
+                rels.append(f"snap/{name}/current")
+            if os.path.isdir(os.path.join(base, "common")) and \
+                    os.listdir(os.path.join(base, "common")):
+                rels.append(f"snap/{name}/common")
+            if rels:
+                size = sum(path_size(os.path.realpath(os.path.join(home, r)))
+                           for r in rels)
+                if size:
+                    out.append((f"snap:{name}", f"{name}（Snap）", rels, size))
+    vardir = os.path.join(home, ".var", "app")
+    if os.path.isdir(vardir):
+        for app_id in sorted(os.listdir(vardir)):
+            if app_id in APPDATA_FORBIDDEN:
+                continue
+            rel = f".var/app/{app_id}"
+            size = path_size(os.path.join(home, rel))
+            if size:
+                out.append((f"flatpak:{app_id}", f"{app_id}（Flatpak）", [rel], size))
+    return out
+
+
+def add_app_data(tar, rel, home):
+    """Snap の current は実体（版ごとのフォルダ）を current という名前で入れる。"""
+    full = os.path.join(home, rel)
+    if rel.startswith("snap/") and rel.endswith("/current"):
+        tar.add(os.path.realpath(full), arcname=rel)
+    else:
+        tar.add(full, arcname=rel)
+
+
+# ------------------------------------------------ 世代管理
+def archive_previous(folder, list_name, keep):
+    """上書きする前に、今あるリスト一式を「過去の書き出し」に移す。"""
+    path = os.path.join(folder, list_name)
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            created = json.load(f).get("created", "")
+        stamp = re.sub(r"[^0-9]", "", created)[:14]
+        if len(stamp) < 14:
+            raise ValueError
+    except Exception:
+        stamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    label = (f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}_"
+             f"{stamp[8:10]}{stamp[10:12]}{stamp[12:14]}")
+    dest = os.path.join(folder, ARCHIVE_DIR, label)
+    os.makedirs(dest, exist_ok=True)
+    settings_path, data_path = companion_paths(path)
+    for p in (path, settings_path, data_path):
+        if os.path.exists(p):
+            shutil.copy2(p, os.path.join(dest, os.path.basename(p)))
+    # 古いものを消す
+    arch = os.path.join(folder, ARCHIVE_DIR)
+    gens = sorted(d for d in os.listdir(arch)
+                  if os.path.isdir(os.path.join(arch, d)))
+    for old in gens[:-keep] if keep > 0 else gens:
+        shutil.rmtree(os.path.join(arch, old), ignore_errors=True)
+
+
+def list_generations(list_path):
+    """[(表示名, パス)]：いちばん新しいものと、過去の書き出し。"""
+    folder = os.path.dirname(os.path.abspath(list_path))
+    name = os.path.basename(list_path)
+    # 過去の書き出しの中を開いている場合は、その上のフォルダを基準にする
+    if os.path.basename(os.path.dirname(folder)) == ARCHIVE_DIR:
+        folder = os.path.dirname(os.path.dirname(folder))
+    out = []
+    latest = os.path.join(folder, name)
+    if os.path.exists(latest):
+        out.append(("いちばん新しい書き出し", latest))
+    arch = os.path.join(folder, ARCHIVE_DIR)
+    if os.path.isdir(arch):
+        for d in sorted(os.listdir(arch), reverse=True):
+            p = os.path.join(arch, d, name)
+            if os.path.exists(p):
+                m = re.match(r"(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)(\d\d)?", d)
+                label = (f"{m.group(1)}/{m.group(2)}/{m.group(3)} "
+                         f"{m.group(4)}:{m.group(5)}" if m else d)
+                out.append((label + " の書き出し", p))
+    return out
+
+
+# ------------------------------------------------ 書き出せていないときの通知
+def notify(title, body):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", APP_NAME, "-i", "dialog-warning",
+                        title, body], capture_output=True)
+
+
+def stale_days(cfg=None):
+    """最後に自動書き出しが成功してから何日たったか（まだなら None）。"""
+    cfg = cfg if cfg is not None else load_config()
+    last = cfg.get("last_success")
+    if not last:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(last)
+    except Exception:
+        return None
+    return (datetime.datetime.now() - t).days
+
+
+# ------------------------------------------------ 前回との違い
+def diff_items(old_items, new_items):
+    key = lambda i: (i["kind"] if i["kind"] != "deb-local" else "github", i["name"])
+    old = {key(i): i for i in old_items}
+    new = {key(i): i for i in new_items}
+    added = [new[k] for k in sorted(set(new) - set(old))]
+    removed = [old[k] for k in sorted(set(old) - set(new))]
+    return added, removed
+
+
+# ------------------------------------------------ お試しモード
+def preview_report(items_todo, repos, settings_path, data_path,
+                   old_codename=""):
+    """何も変えずに、戻したときに起きることをまとめる（HTML）。"""
+    home = os.path.expanduser("~")
+    h = ["<h3>お試し：戻すと、こうなります（まだ何も変えていません）</h3>"]
+    # アプリ
+    h.append(f"<b>① 入るアプリ：{len(items_todo)} 個</b><br>")
+    by = {}
+    for it in items_todo:
+        by.setdefault(KIND_LABEL.get(it["kind"], it["kind"]), []).append(it["name"])
+    for k, names in by.items():
+        h.append(f"　{k}：" + "、".join(names) + "<br>")
+    # 入手先
+    if repos:
+        cur = os_codename()
+        h.append("<br><b>追加の入手先</b><br>")
+        if old_codename and cur and old_codename != cur:
+            h.append(f"　※書き出したときの Ubuntu（{old_codename}）と今の Ubuntu（{cur}）が"
+                     "違うので、版の名前を直して登録します<br>")
+        for r in repos:
+            if not r.get("file"):
+                continue
+            ok, why = check_repo(r)
+            mark = {True: "✓", False: "✗", None: "？"}[ok]
+            note = {True: "", False: f"（{why}。登録しません）",
+                    None: f"（{why}。そのまま登録します）"}[ok]
+            h.append(f"　{mark} {repo_label(r)}{note}<br>")
+    # 設定とデータ
+    if os.path.exists(settings_path):
+        with open(settings_path, encoding="utf-8") as f:
+            info = json.load(f)
+        old_home = info.get("home", "")
+        now = collect_desktop()
+        h.append("<br><b>② デスクトップの設定</b><br>")
+        for label, g in info.get("desktop", {}).items():
+            same = True
+            cur = now.get(label, {})
+            for d, dump in g.get("dirs", {}).items():
+                if old_home and old_home != home:
+                    dump = dump.replace(old_home + "/", home + "/")
+                if dump.strip() != cur.get("dirs", {}).get(d, "").strip():
+                    same = False
+            for k, v in g.get("keys", {}).items():
+                if v.strip() != cur.get("keys", {}).get(k, "").strip():
+                    same = False
+            h.append(f"　{'（今と同じ）' if same else '変わる：'} {label}<br>")
+        if info.get("data") and os.path.exists(data_path):
+            h.append("<br><b>② 個人データ</b><br>")
+            with tarfile.open(data_path, "r:gz") as tar:
+                names = [m for m in tar.getmembers() if m.isfile()]
+            for e in info["data"]:
+                mine = [m for m in names if any(
+                    m.name == p or m.name.startswith(p.rstrip("/") + "/")
+                    for p in e["paths"])]
+                over = sum(1 for m in mine
+                           if os.path.exists(os.path.join(home, m.name)))
+                h.append(f"　{e['label']}：{len(mine)} 個のファイル"
+                         + (f"（うち {over} 個は今あるものを上書き）" if over else "（すべて新しく置く）")
+                         + "<br>")
+    else:
+        h.append("<br>② 設定とデータ：保存されていません<br>")
+    return "".join(h)
 
 
 # ------------------------------------------------------- 書き出し・復元スクリプト
@@ -669,6 +960,7 @@ def new_meta():
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "hostname": platform.node(),
         "os": os_name(),
+        "codename": os_codename(),
     }
 
 
@@ -685,6 +977,8 @@ def cli_export(folder):
             raise RuntimeError(f"保存先が見つかりません（USB を外していませんか？）: {folder}")
         items, _ = collect_items()
         path = os.path.join(folder, auto_list_name())
+        archive_previous(folder, auto_list_name(),
+                         int(cfg.get("keep_generations", DEFAULT_KEEP)))
         meta = new_meta()
         meta["repos"] = collect_repos()
         write_list_file(path, items, meta)
@@ -694,6 +988,7 @@ def cli_export(folder):
         except Exception as e:
             extra = f"設定・データは失敗: {e}"
         cfg["last_export"] = f"{stamp} 成功（{len(items)} 個 / {extra}）"
+        cfg["last_success"] = datetime.datetime.now().isoformat(timespec="seconds")
         save_config(cfg)
         print(f"書き出しました: {path}")
         return 0
@@ -701,6 +996,13 @@ def cli_export(folder):
         cfg["last_export"] = f"{stamp} 失敗: {e}"
         save_config(cfg)
         print(f"書き出しに失敗しました: {e}", file=sys.stderr)
+        days = stale_days(cfg)
+        limit = int(cfg.get("notify_days", DEFAULT_NOTIFY_DAYS))
+        if days is None or days >= limit:
+            notify("よみがえり窓：リストを書き出せていません",
+                   (f"{days} 日間、" if days else "") +
+                   "自動書き出しに失敗しています。保存先の USB を挿すか、"
+                   "よみがえり窓の「自動書き出し…」で保存先を確かめてください。")
         return 1
 
 
@@ -913,7 +1215,8 @@ def run_gui(open_path=None, wizard=False):
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
         QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
-        QLabel, QLineEdit, QListWidget, QMainWindow, QScrollArea, QStackedWidget, QMessageBox, QPlainTextEdit,
+        QLabel, QLineEdit, QListWidget, QMainWindow, QScrollArea, QStackedWidget,
+        QSpinBox, QTextBrowser, QMessageBox, QPlainTextEdit,
         QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
         QToolBar, QVBoxLayout, QWidget,
     )
@@ -944,6 +1247,19 @@ def run_gui(open_path=None, wizard=False):
             self.period.setCurrentIndex(
                 1 if cfg.get("period") == "daily" else 0)
             form.addRow("間隔", self.period)
+            allcfg = load_config()
+            self.keep = QSpinBox()
+            self.keep.setRange(0, 50)
+            self.keep.setValue(int(allcfg.get("keep_generations", DEFAULT_KEEP)))
+            self.keep.setSuffix(" 回分")
+            self.keep.setToolTip("上書きする前の書き出しを「過去の書き出し」フォルダに残します。"
+                                 "0 にすると残しません。")
+            form.addRow("過去の書き出しを残す", self.keep)
+            self.ndays = QSpinBox()
+            self.ndays.setRange(1, 90)
+            self.ndays.setValue(int(allcfg.get("notify_days", DEFAULT_NOTIFY_DAYS)))
+            self.ndays.setSuffix(" 日")
+            form.addRow("書き出せていないとき通知するまで", self.ndays)
             last = load_config().get("last_export", "まだありません")
             nxt = next_auto_export() if cfg.get("enabled") else ""
             info = QLabel(f"前回: {last}" + (f"\n次回: {nxt}" if nxt else ""))
@@ -981,6 +1297,8 @@ def run_gui(open_path=None, wizard=False):
             cfg = load_config()
             cfg["auto_export"] = {"enabled": on, "folder": folder,
                                   "period": self.period.currentData()}
+            cfg["keep_generations"] = self.keep.value()
+            cfg["notify_days"] = self.ndays.value()
             save_config(cfg)
             if on:
                 rc = cli_export(folder)
@@ -1013,6 +1331,31 @@ def run_gui(open_path=None, wizard=False):
                 self.boxes[label] = cb
                 v.addWidget(cb)
             v.addWidget(QLabel("壁紙の画像は、ホームフォルダ内にあれば自動で保存します。"))
+            v.addWidget(QLabel("<b>アプリのデータ（Snap・Flatpak）</b>"
+                               "　※ブラウザはパスワードが入っているので出てきません"))
+            chosen = set(self.cfg.get("app_data", []))
+            self.app_boxes = {}
+            sc = QScrollArea()
+            sc.setWidgetResizable(True)
+            sc.setMaximumHeight(170)
+            inner = QWidget()
+            iv = QVBoxLayout(inner)
+            cands = app_data_candidates()
+            if not cands:
+                iv.addWidget(QLabel("データのあるアプリは見つかりませんでした。"))
+            for key, label, rels, size in cands:
+                name = key.split(":", 1)[1]
+                text = f"{label}　（{human_size(size)}）"
+                if name in APPDATA_CAUTION:
+                    text += "　⚠ ログイン情報も含まれます。保存先の管理に注意"
+                cb = QCheckBox(text)
+                cb.setChecked(key in chosen)
+                cb.setToolTip("、".join("~/" + r for r in rels))
+                self.app_boxes[key] = cb
+                iv.addWidget(cb)
+            iv.addStretch(1)
+            sc.setWidget(inner)
+            v.addWidget(sc)
             v.addWidget(QLabel("ほかに保存したいフォルダ・ファイル（ホームフォルダの中）:"))
             self.extra = QListWidget()
             for rel in self.cfg.get("data_extra", []):
@@ -1034,7 +1377,7 @@ def run_gui(open_path=None, wizard=False):
             btns.accepted.connect(self.accept)
             btns.rejected.connect(self.reject)
             v.addWidget(btns)
-            self.resize(560, 520)
+            self.resize(620, 680)
 
         def _add(self, path):
             home = os.path.expanduser("~")
@@ -1072,6 +1415,8 @@ def run_gui(open_path=None, wizard=False):
                                   if cb.isEnabled()}
             cfg["data_extra"] = [self.extra.item(i).text()
                                  for i in range(self.extra.count())]
+            cfg["app_data"] = [k for k, cb in self.app_boxes.items()
+                               if cb.isChecked()]
             save_config(cfg)
             super().accept()
 
@@ -1128,9 +1473,13 @@ def run_gui(open_path=None, wizard=False):
                 # 画像などのデータを先に戻す（壁紙の設定が画像を指すため）
                 if labels_d:
                     try:
+                        restore_data.skipped = []
                         n = restore_data(self.data_path, labels_d,
                                          self.info["data"])
                         lines.append(f"✓ 個人データ {len(labels_d)} 種類（{n} 個）")
+                        for sk in getattr(restore_data, "skipped", []):
+                            lines.append(f"✗ {sk}：アプリを一度起動してから、"
+                                         "もう一度「設定とデータを戻す」をしてください")
                     except Exception as e:
                         lines.append(f"✗ 個人データ: {e}")
                 for label, ok, msg in restore_desktop(
@@ -1167,6 +1516,19 @@ def run_gui(open_path=None, wizard=False):
                 self, APP_NAME, "戻しました。\n" + "\n".join(lines) +
                 "\n\n全部を反映させるには、一度ログアウトしてログインし直してください。")
             super().accept()
+
+    def html_dialog(parent, title, html):
+        d = QDialog(parent)
+        d.setWindowTitle(title)
+        v = QVBoxLayout(d)
+        t = QTextBrowser()
+        t.setHtml(html)
+        v.addWidget(t)
+        bb = QDialogButtonBox(QDialogButtonBox.Close)
+        bb.rejected.connect(d.reject)
+        v.addWidget(bb)
+        d.resize(640, 560)
+        d.exec()
 
     class RestoreWizard(QDialog):
         """かんたん復元：アプリ → 設定とデータ → 仕上げ を順に進める。"""
@@ -1212,6 +1574,23 @@ def run_gui(open_path=None, wizard=False):
             lab = QLabel(t)
             lab.setWordWrap(True)
             l0.addWidget(lab)
+            gens = list_generations(win.list_path)
+            if len(gens) > 1:
+                row0 = QHBoxLayout()
+                row0.addWidget(QLabel("どの時点に戻しますか："))
+                self.gen = QComboBox()
+                for label, path in gens:
+                    self.gen.addItem(label, path)
+                cur = os.path.abspath(win.list_path)
+                for k in range(self.gen.count()):
+                    if os.path.abspath(self.gen.itemData(k)) == cur:
+                        self.gen.setCurrentIndex(k)
+                self.gen.activated.connect(self.change_generation)
+                row0.addWidget(self.gen, 1)
+                l0.addLayout(row0)
+            b_try = QPushButton("お試し：戻すと何が起きるか見る（何も変えません）")
+            b_try.clicked.connect(win.preview)
+            l0.addWidget(b_try, 0, Qt.AlignLeft)
             l0.addStretch(1)
             self.stack.addWidget(p0)
 
@@ -1301,6 +1680,15 @@ def run_gui(open_path=None, wizard=False):
             self.refresh_app_page()
             self.go(0)
 
+        def change_generation(self, idx):
+            path = self.gen.itemData(idx)
+            if not path or os.path.abspath(path) == os.path.abspath(self.win.list_path):
+                return
+            win = self.win
+            self.close()
+            win.open_list(path)
+            win.start_wizard()
+
         # ---- 画面の切り替え
         def go(self, i):
             i = max(0, min(3, i))
@@ -1359,6 +1747,11 @@ def run_gui(open_path=None, wizard=False):
                     if repos:
                         t += ("<br><br>追加の入手先も登録します：<br>・" +
                               "<br>・".join(repo_label(r) for r in repos if r["file"]))
+                    bad = self.win.unusable_repos()
+                    if bad:
+                        t += ("<br><br>次の入手先は、この Ubuntu では使えないので登録しません"
+                              "（そこから入るアプリは失敗します）：<br>・" +
+                              "<br>・".join(f"{repo_label(r)}（{why}）" for r, why in bad))
                     if any((i["kind"], i["name"]) in PRE_ROOT for i in todo):
                         t += ("<br><br>※動画・音楽コーデックは、Microsoft フォントの"
                               "利用規約に同意したものとして入れます。")
@@ -1487,7 +1880,7 @@ def run_gui(open_path=None, wizard=False):
         def __init__(self):
             super().__init__()
             self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
-            self.resize(1000, 680)
+            self.resize(1120, 700)
             self.items = []
             self.row_of = {}
             self.mode = "list"       # list / catalog
@@ -1502,9 +1895,19 @@ def run_gui(open_path=None, wizard=False):
             self._buf = ""
             self.install_listeners = []
             self.wizard = None
+            self._repo_check = {}
             self._build_ui()
             self._set_info("「① 今のアプリを書き出す」「② リストを開く」"
                            "「定番カタログ」のどれかから始めてください。")
+            cfg = load_config()
+            if cfg.get("auto_export", {}).get("enabled"):
+                days = stale_days(cfg)
+                limit = int(cfg.get("notify_days", DEFAULT_NOTIFY_DAYS))
+                if days is None or days >= limit:
+                    self._set_info(
+                        "⚠ 自動書き出しが" + (f" {days} 日間" if days else "") +
+                        "成功していません。保存先の USB を挿すか、「自動書き出し…」で"
+                        "保存先を確かめてください。\n前回: " + cfg.get("last_export", "なし"))
 
         # ---- 画面づくり
         def _build_ui(self):
@@ -1537,6 +1940,8 @@ def run_gui(open_path=None, wizard=False):
             act("バックアップする個人データ…", self.data_choice_dialog)
             act("自動書き出し…", self.auto_export_dialog)
             act("リストを保存", self.save_list)
+            act("お試し（確認だけ）", self.preview)
+            act("前回との違い…", self.show_diff)
 
             central = QWidget()
             v = QVBoxLayout(central)
@@ -2029,11 +2434,88 @@ def run_gui(open_path=None, wizard=False):
             if ans == QMessageBox.Yes:
                 self.start_install(targets)
 
+        def migrated_repos(self):
+            old = self.list_meta.get("codename", "")
+            new = os_codename()
+            return [migrate_repo(r, old, new) for r in self.list_meta.get("repos", [])
+                    if r.get("file") or r.get("keys")]
+
+        def unusable_repos(self):
+            """この Ubuntu で使えない入手先 [(repo, 理由)]（結果は覚えておく）。"""
+            bad = []
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                for r in self.migrated_repos():
+                    if not r.get("file"):
+                        continue
+                    key = r["content"]
+                    if key not in self._repo_check:
+                        self._repo_check[key] = check_repo(r)
+                    ok, why = self._repo_check[key]
+                    if ok is False:
+                        bad.append((r, why))
+            finally:
+                QApplication.restoreOverrideCursor()
+            return bad
+
         def current_repos(self, targets):
             if self.mode != "list" or not any(i["kind"] == "apt" for i in targets):
                 return []
-            return [r for r in self.list_meta.get("repos", [])
-                    if r.get("file") or r.get("keys")]
+            bad = {r["content"] for r, _ in self.unusable_repos()}
+            return [r for r in self.migrated_repos() if r.get("content") not in bad]
+
+        def preview(self):
+            if self.mode != "list" or not self.list_path:
+                QMessageBox.information(self, APP_NAME,
+                                        "先に「② リストを開く」で、戻したいリストを開いてください。")
+                return
+            todo = self.checked_items()
+            settings_path, data_path = companion_paths(self.list_path)
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                html = preview_report(
+                    todo, self.migrated_repos() if any(i["kind"] == "apt" for i in todo)
+                    else [], settings_path, data_path, self.list_meta.get("codename", ""))
+            finally:
+                QApplication.restoreOverrideCursor()
+            html_dialog(self, "お試し（何も変えていません）", html)
+
+        def show_diff(self):
+            cfg = load_config()
+            folder = cfg.get("auto_export", {}).get("folder", "")
+            start = os.path.join(folder, auto_list_name()) if folder and \
+                os.path.exists(os.path.join(folder, auto_list_name())) else \
+                (self.list_path or os.path.expanduser("~"))
+            path, _ = QFileDialog.getOpenFileName(
+                self, "くらべるリスト（前回の書き出し）を選んでください", start,
+                "よみがえりリスト (*.json)")
+            if not path:
+                return
+            try:
+                with open(path, encoding="utf-8") as f:
+                    old = json.load(f)
+            except Exception as e:
+                QMessageBox.critical(self, APP_NAME, f"読み込めませんでした。\n{e}")
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                now, _ = collect_items()
+            finally:
+                QApplication.restoreOverrideCursor()
+            added, removed = diff_items(old.get("items", []), now)
+
+            def block(title, items):
+                if not items:
+                    return f"<b>{title}：なし</b><br>"
+                by = {}
+                for it in items:
+                    by.setdefault(KIND_LABEL.get(it["kind"], it["kind"]), []).append(it["name"])
+                return (f"<b>{title}：{len(items)} 個</b><br>" +
+                        "".join(f"　{k}：" + "、".join(v) + "<br>" for k, v in by.items()))
+            html = (f"<h3>{old.get('created', '?')} の書き出しとくらべて</h3>" +
+                    block("➕ 増えたアプリ", added) + "<br>" +
+                    block("➖ 消したアプリ", removed))
+            html_dialog(self, "前回との違い", html)
 
         def wizard_action(self):
             if self.mode != "list" or not self.list_path:
