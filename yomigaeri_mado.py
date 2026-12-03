@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.3.0
+よみがえり窓 (Yomigaeri-mado) v0.7.0
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -19,6 +19,8 @@ Ubuntu の再インストール後に、前のアプリをまとめて入れ直�
  12. お試しモード（何も変えずに、戻すと何が起きるかを確認）
  13. 新しい Ubuntu への引っ越し対応（入手先の版の名前を直し、使えないものを知らせる）
  14. Snap / Flatpak のアプリごとのデータの保存と、前回の書き出しとの違いの表示
+ 15. 窓シリーズ（作者の自作ソフト）を、カタログから最新版でまとめて入れる
+ 16. ブラウザのブックマーク（Firefox・Chrome など）の保存と復元
 
 コマンドで使う場合:
   yomigaeri-mado --export フォルダ   リストと復元スクリプトを書き出す（画面なし）
@@ -38,14 +40,18 @@ import os
 import platform
 import re
 import shlex
+import sqlite3
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -323,10 +329,53 @@ def collect_items():
 
 
 def load_catalog():
+    """カタログを読む。窓シリーズ（GitHub）のパッケージ名は GitHub に問い合わせる。
+    (items, 名前を調べられなかったものの表示名) を返す。"""
     with open(CATALOG_PATH, encoding="utf-8") as f:
         data = json.load(f)
-    return [i for i in data["items"]
-            if i.get("kind") in KIND_LABEL and i.get("name")]
+    items = [i for i in data["items"] if i.get("kind") in KIND_LABEL]
+    items, missing = resolve_github_names(items)
+    return [i for i in items if i.get("name")], missing
+
+
+def github_deb_package(repo, timeout=8):
+    """GitHub の最新リリースに付いている DEB から、パッケージ名を調べる。"""
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "yomigaeri-mado"})
+    try:
+        data = json.load(urllib.request.urlopen(req, timeout=timeout))
+    except Exception:
+        return ""
+    for a in data.get("assets", []):
+        if a.get("name", "").endswith(".deb"):
+            return a["name"].split("_")[0]
+    return ""
+
+
+def resolve_github_names(items):
+    """name のない GitHub の項目に、パッケージ名を入れる（覚えておいて次から使う）。"""
+    need = [i for i in items if i["kind"] == "github" and not i.get("name")]
+    if not need:
+        return items, []
+    cfg = load_config()
+    cache = cfg.setdefault("pkg_cache", {})
+    todo = sorted({i["repo"] for i in need if i["repo"] not in cache})
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for repo, pkg in zip(todo, ex.map(github_deb_package, todo)):
+                if pkg:
+                    cache[repo] = pkg
+        save_config(cfg)
+    missing = []
+    for i in need:
+        pkg = cache.get(i["repo"])
+        if pkg:
+            i["name"] = pkg
+        else:
+            missing.append(i.get("label") or i["repo"])
+    return items, missing
 
 
 # ------------------------------------------------- 追加の入手先（PPA など）
@@ -575,9 +624,15 @@ def export_extras(list_path, with_data=True):
         os.replace(tmp, data_path)
     elif os.path.exists(data_path):
         os.remove(data_path)
+    bookmarks = {}
+    if with_data and load_config().get("data_choice", {}).get(BOOKMARK_LABEL, True):
+        try:
+            bookmarks = collect_bookmarks()
+        except Exception:
+            bookmarks = {}
     info = {"format": 1, "created": datetime.datetime.now()
             .isoformat(timespec="seconds"), "home": home,
-            "desktop": groups, "data": index,
+            "desktop": groups, "data": index, "bookmarks": bookmarks,
             "data_file": os.path.basename(data_path) if index else ""}
     tmp = settings_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -585,7 +640,8 @@ def export_extras(list_path, with_data=True):
     os.replace(tmp, settings_path)
     size = human_size(os.path.getsize(data_path)) if index else "なし"
     return (f"デスクトップ設定 {len(groups)} 種類 / 個人データ {len(index)} 種類"
-            f"（{size}）")
+            f"（{size}）" + (f" / ブックマーク {len(bookmarks)} ブラウザ"
+                            if bookmarks else ""))
 
 
 def restore_data(data_path, labels, index):
@@ -874,6 +930,219 @@ def preview_report(items_todo, repos, settings_path, data_path,
     else:
         h.append("<br>② 設定とデータ：保存されていません<br>")
     return "".join(h)
+
+
+# ------------------------------------------------- ブラウザのブックマーク
+BOOKMARK_LABEL = "ブラウザのブックマーク"
+FIREFOX_ROOTS = ["~/snap/firefox/common/.mozilla/firefox", "~/.mozilla/firefox",
+                 "~/.var/app/org.mozilla.firefox/.mozilla/firefox"]
+# (表示名, [プロフィールの場所], [動いているか調べるプロセス名])
+CHROME_LIKE = [
+    ("Google Chrome", ["~/.config/google-chrome/Default"], ["chrome"]),
+    ("Chromium", ["~/snap/chromium/common/chromium/Default",
+                  "~/.config/chromium/Default"], ["chromium", "chrome"]),
+    ("Microsoft Edge", ["~/.config/microsoft-edge/Default"], ["msedge"]),
+    ("Brave", ["~/.config/BraveSoftware/Brave-Browser/Default"], ["brave"]),
+]
+FIREFOX_ROOT_TITLES = {"toolbar_____": "ブックマークツールバー",
+                       "menu________": "ブックマークメニュー",
+                       "unfiled_____": "他のブックマーク",
+                       "mobile______": "モバイルのブックマーク"}
+
+
+def firefox_profile():
+    """いちばん最近使った Firefox のプロフィールのフォルダ。"""
+    best, best_t = "", 0
+    for root in FIREFOX_ROOTS:
+        root = os.path.expanduser(root)
+        if not os.path.isdir(root):
+            continue
+        for d in os.listdir(root):
+            pl = os.path.join(root, d, "places.sqlite")
+            if os.path.isfile(pl) and os.path.getmtime(pl) > best_t:
+                best, best_t = os.path.join(root, d), os.path.getmtime(pl)
+    return best
+
+
+def _html_doc(body_lines):
+    return "\n".join([
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
+        '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+        "<TITLE>Bookmarks</TITLE>", "<H1>Bookmarks</H1>", "<DL><p>"]
+        + body_lines + ["</DL><p>", ""])
+
+
+def firefox_bookmarks_html(profile):
+    """Firefox のブックマークを、どのブラウザでも読み込める HTML にする。(html, 件数)"""
+    tmp = tempfile.mkdtemp(prefix="yomigaeri_ff_")
+    try:
+        for ext in ("", "-wal"):
+            src = os.path.join(profile, "places.sqlite" + ext)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(tmp, "places.sqlite" + ext))
+        con = sqlite3.connect(os.path.join(tmp, "places.sqlite"))
+        rows = con.execute(
+            "SELECT b.id, b.parent, b.type, b.title, p.url, b.position, b.guid "
+            "FROM moz_bookmarks b LEFT JOIN moz_places p ON b.fk = p.id").fetchall()
+        con.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    kids = {}
+    for r in rows:
+        kids.setdefault(r[1], []).append(r)
+    for v in kids.values():
+        v.sort(key=lambda r: r[5] or 0)
+    count = 0
+
+    def walk(pid, depth):
+        nonlocal count
+        out = []
+        pad = "    " * depth
+        for rid, _p, typ, title, url, _pos, _g in kids.get(pid, []):
+            if typ == 1 and url and not url.startswith("place:"):
+                out.append(f'{pad}<DT><A HREF="{html_escape(url)}">'
+                           f'{html_escape(title or url)}</A>')
+                count += 1
+            elif typ == 2:
+                sub = walk(rid, depth + 1)
+                if sub:
+                    out += [f"{pad}<DT><H3>{html_escape(title or '')}</H3>",
+                            f"{pad}<DL><p>"] + sub + [f"{pad}</DL><p>"]
+        return out
+
+    body = []
+    roots = {r[6]: r[0] for r in rows}
+    for guid, name in FIREFOX_ROOT_TITLES.items():
+        if guid not in roots:
+            continue
+        sub = walk(roots[guid], 2)
+        if sub:
+            attr = ' PERSONAL_TOOLBAR_FOLDER="true"' if guid == "toolbar_____" else ""
+            body += [f"    <DT><H3{attr}>{name}</H3>", "    <DL><p>"] + sub + \
+                ["    </DL><p>"]
+    return _html_doc(body), count
+
+
+def chrome_bookmarks_html(data):
+    """Chrome 系の Bookmarks（JSON）を HTML にする。(html, 件数)"""
+    count = 0
+
+    def walk(node, depth):
+        nonlocal count
+        out = []
+        pad = "    " * depth
+        for c in node.get("children", []):
+            if c.get("type") == "url":
+                out.append(f'{pad}<DT><A HREF="{html_escape(c.get("url", ""))}">'
+                           f'{html_escape(c.get("name", ""))}</A>')
+                count += 1
+            elif c.get("type") == "folder":
+                sub = walk(c, depth + 1)
+                if sub:
+                    out += [f"{pad}<DT><H3>{html_escape(c.get('name', ''))}</H3>",
+                            f"{pad}<DL><p>"] + sub + [f"{pad}</DL><p>"]
+        return out
+
+    body = []
+    for key, name in (("bookmark_bar", "ブックマーク バー"),
+                      ("other", "その他のブックマーク"),
+                      ("synced", "モバイルのブックマーク")):
+        node = data.get("roots", {}).get(key)
+        if node:
+            sub = walk(node, 2)
+            if sub:
+                attr = ' PERSONAL_TOOLBAR_FOLDER="true"' if key == "bookmark_bar" else ""
+                body += [f"    <DT><H3{attr}>{name}</H3>", "    <DL><p>"] + sub + \
+                    ["    </DL><p>"]
+    return _html_doc(body), count
+
+
+def chrome_profile(dirs):
+    for d in dirs:
+        d = os.path.expanduser(d)
+        if os.path.isdir(d):
+            return d
+    return ""
+
+
+def collect_bookmarks():
+    """{表示名: {"kind", "html", "count", "json"}}（パスワードや履歴は入れない）"""
+    out = {}
+    prof = firefox_profile()
+    if prof:
+        try:
+            html, n = firefox_bookmarks_html(prof)
+            if n:
+                out["Firefox"] = {"kind": "firefox", "html": html, "count": n}
+        except Exception:
+            pass
+    for label, dirs, _procs in CHROME_LIKE:
+        d = chrome_profile(dirs)
+        path = os.path.join(d, "Bookmarks") if d else ""
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+            html, n = chrome_bookmarks_html(json.loads(raw))
+            if n:
+                out[label] = {"kind": "chrome", "html": html, "count": n,
+                              "json": raw}
+        except Exception:
+            pass
+    return out
+
+
+def browser_running(procs):
+    for p in procs:
+        if subprocess.run(["pgrep", "-x", p], capture_output=True).returncode == 0:
+            return True
+    return False
+
+
+def restore_bookmarks(saved, labels):
+    """選んだブラウザのブックマークを戻す。[(表示名, 成功, メッセージ)]"""
+    home = os.path.expanduser("~")
+    results = []
+    for label in labels:
+        b = saved.get(label)
+        if not b:
+            continue
+        html_path = os.path.join(home, f"ブックマーク_{label.replace(' ', '_')}.html")
+        try:
+            with open(html_path, "w", encoding="utf-8") as f:
+                f.write(b["html"])
+        except Exception as e:
+            results.append((label, False, f"ファイルを作れませんでした: {e}"))
+            continue
+        guide = (f"ホームフォルダの「{os.path.basename(html_path)}」を、"
+                 f"ブラウザの「ブックマークをインポート」（HTML から）で読み込んでください")
+        if b["kind"] == "firefox":
+            results.append((label, True,
+                            f"{b['count']} 件をファイルにしました。Firefox の"
+                            "「ブックマークを管理」→「インポートとバックアップ」→"
+                            f"「HTML からインポート」で「{os.path.basename(html_path)}」"
+                            "を選んでください"))
+            continue
+        spec = next((c for c in CHROME_LIKE if c[0] == label), None)
+        d = chrome_profile(spec[1]) if spec else ""
+        if not d:
+            results.append((label, False, f"{label} がまだ使われていません。{guide}"))
+            continue
+        if browser_running(spec[2]):
+            results.append((label, False, f"{label} が開いています。"
+                            "ブラウザを閉じてから、もう一度戻してください"))
+            continue
+        target = os.path.join(d, "Bookmarks")
+        try:
+            if os.path.exists(target):
+                shutil.copy2(target, target + ".yomigaeri-bak")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(b["json"])
+            results.append((label, True, f"{b['count']} 件を戻しました"))
+        except Exception as e:
+            results.append((label, False, f"{e}　{guide}"))
+    return results
 
 
 # ------------------------------------------------------- 書き出し・復元スクリプト
@@ -1214,7 +1483,7 @@ def run_gui(open_path=None, wizard=False):
     from PySide6.QtGui import QAction, QColor, QFont
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-        QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
+        QAbstractItemView, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
         QLabel, QLineEdit, QListWidget, QMainWindow, QScrollArea, QStackedWidget,
         QSpinBox, QTextBrowser, QMessageBox, QPlainTextEdit,
         QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
@@ -1331,6 +1600,17 @@ def run_gui(open_path=None, wizard=False):
                 self.boxes[label] = cb
                 v.addWidget(cb)
             v.addWidget(QLabel("壁紙の画像は、ホームフォルダ内にあれば自動で保存します。"))
+            found = [l for l, dirs, _p in CHROME_LIKE
+                     if (lambda d: d and os.path.isfile(os.path.join(d, "Bookmarks")))(
+                         chrome_profile(dirs))]
+            if firefox_profile():
+                found.insert(0, "Firefox")
+            self.bm_box = QCheckBox(
+                f"{BOOKMARK_LABEL}　（{('・'.join(found)) if found else '見つかりません'}）"
+                "　※パスワードや履歴は入れません")
+            self.bm_box.setChecked(bool(found) and choice.get(BOOKMARK_LABEL, True))
+            self.bm_box.setEnabled(bool(found))
+            v.addWidget(self.bm_box)
             v.addWidget(QLabel("<b>アプリのデータ（Snap・Flatpak）</b>"
                                "　※ブラウザはパスワードが入っているので出てきません"))
             chosen = set(self.cfg.get("app_data", []))
@@ -1413,6 +1693,8 @@ def run_gui(open_path=None, wizard=False):
             cfg = load_config()
             cfg["data_choice"] = {l: cb.isChecked() for l, cb in self.boxes.items()
                                   if cb.isEnabled()}
+            if self.bm_box.isEnabled():
+                cfg["data_choice"][BOOKMARK_LABEL] = self.bm_box.isChecked()
             cfg["data_extra"] = [self.extra.item(i).text()
                                  for i in range(self.extra.count())]
             cfg["app_data"] = [k for k, cb in self.app_boxes.items()
@@ -1455,13 +1737,23 @@ def run_gui(open_path=None, wizard=False):
             elif self.info.get("data"):
                 v.addWidget(QLabel("個人データのファイルが見つかりません: " +
                                    os.path.basename(data_path)))
+            self.bm = {}
+            if self.info.get("bookmarks"):
+                v.addWidget(QLabel("<b>ブラウザのブックマーク</b>"
+                                   "（Chrome 系はブラウザを閉じてから戻してください）"))
+                for label, b in self.info["bookmarks"].items():
+                    cb = QCheckBox(f"{label}　（{b.get('count', 0)} 件）")
+                    cb.setChecked(True)
+                    self.bm[label] = cb
+                    v.addWidget(cb)
             v.addStretch(1)
             sc.setWidget(inner)
             outer.addWidget(sc)
 
         def anything(self):
             return any(cb.isChecked() for cb in
-                       list(self.desk.values()) + list(self.data.values()))
+                       list(self.desk.values()) + list(self.data.values()) +
+                       list(self.bm.values()))
 
         def apply(self):
             """選んだものを戻して、結果の行を返す。"""
@@ -1487,6 +1779,11 @@ def run_gui(open_path=None, wizard=False):
                         self.info.get("home", "")):
                     lines.append(("✓ " if ok else "✗ ") + label +
                                  ("" if ok else f": {msg}"))
+                labels_b = [l for l, cb in self.bm.items() if cb.isChecked()]
+                for label, ok, msg in restore_bookmarks(
+                        self.info.get("bookmarks", {}), labels_b):
+                    lines.append(("✓ " if ok else "✗ ") +
+                                 f"ブックマーク（{label}）：{msg}")
             finally:
                 QApplication.restoreOverrideCursor()
             return lines
@@ -2167,6 +2464,10 @@ def run_gui(open_path=None, wizard=False):
                 if r is not None and self.state_of(r) != "インストール済み":
                     self._check(k, True)
                     n += 1
+            rows = sorted(self.row_of[k] for k in keys if k in self.row_of)
+            if rows:
+                self.table.scrollToItem(self.table.item(rows[0], COL_NAME),
+                                        QAbstractItemView.PositionAtTop)
             self._set_info(f"セット「{name}」のうち、まだ入っていない {n} 個に"
                            "チェックを入れました。")
 
@@ -2369,14 +2670,19 @@ def run_gui(open_path=None, wizard=False):
 
         # ---- 定番カタログ
         def open_catalog(self):
+            if self.dirty and not self.confirm_discard():
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            self._set_info("カタログを読み込んでいます…（窓シリーズの最新版を確認中）")
+            QApplication.processEvents()
             try:
-                items = load_catalog()
+                items, missing = load_catalog()
             except Exception as e:
+                QApplication.restoreOverrideCursor()
                 QMessageBox.critical(self, APP_NAME,
                                      f"カタログを読み込めませんでした。\n{e}")
                 return
-            if self.dirty and not self.confirm_discard():
-                return
+            QApplication.restoreOverrideCursor()
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 self.fill_table(items, "catalog")
@@ -2388,7 +2694,10 @@ def run_gui(open_path=None, wizard=False):
             self._set_info(
                 f"定番カタログ：{len(items)} 個のうち {n} 個がまだ入っていません。\n"
                 "ほしいものにチェックを入れるか、「セットで選ぶ」からまとめて選んで、"
-                "「③」を押してください。")
+                "「③」を押してください。"
+                "「窓シリーズ全部」のセットで、作者の自作ソフトをまとめて選べます。"
+                + (f"\n※GitHub から確認できなかったもの：{'、'.join(missing)}"
+                   "（インターネットにつながっているか確かめてください）" if missing else ""))
 
         def confirm_discard(self):
             ans = QMessageBox.question(
