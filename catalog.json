@@ -578,6 +578,31 @@
    "sets": [
     "窓シリーズ全部"
    ]
+  },
+  {
+   "kind": "github",
+   "repo": "kenjiiida-commits/KazariMado",
+   "label": "かざり窓",
+   "desc": "YouTube のサムネイルを作る",
+   "category": "窓シリーズ（作者の自作ソフト）",
+   "sets": [
+    "窓シリーズ全部"
+   ]
+  },
+  {
+   "kind": "github",
+   "repo": "kenjiiida-commits/TsunagiMado",
+   "label": "つなぎ窓",
+   "desc": "Wi-Fi などのドライバーを調べて入れる",
+   "category": "窓シリーズ（作者の自作ソフト）",
+   "sets": [
+    "窓シリーズ全部"
+   ]
   }
- ]
+ ],
+ "auto_series": {
+  "user": "kenjiiida-commits",
+  "category": "窓シリーズ（作者の自作ソフト）",
+  "set": "窓シリーズ全部"
+ }
 }

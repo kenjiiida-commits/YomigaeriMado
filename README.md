@@ -4,6 +4,9 @@ Ubuntu を再インストールしたあとに、前のパソコンに入れて�
 
 ## できること
 
+- **窓シリーズの自動発見**：作者が GitHub に新しいソフトを公開すると、カタログを更新しなくても自動で「窓シリーズ」に並びます
+- **別のディストリへの引っ越し**：Linux Mint・Kubuntu・KDE neon などに入れ直しても戻せます。Snap が使えないときは Flatpak 版に置きかえ、KDE Plasma・Cinnamon・fcitx5 の設定も保存します。前と違うデスクトップでは、使える設定だけを戻します
+- **もじ窓との連携**：かんたん復元の仕上げで、日本語入力の設定を「もじ窓」に任せられます（入っていなければ GitHub から入れて開きます）
 - **窓シリーズ**：作者の自作ソフト（みつけ窓・いれ窓・そらみ窓など16本）を定番カタログに載せています。「窓シリーズ全部」のセットを選ぶと、GitHub から最新版をまとめて入れられます
 - **ブラウザのブックマーク**：Firefox・Google Chrome・Chromium・Edge・Brave のブックマークを保存して戻します（パスワードや履歴は保存しません）。Chrome 系は自動で戻し、Firefox は読み込み用のファイルを作って手順を案内します
 - **かんたん復元**：「① アプリを入れる → ② 設定とデータを戻す → ③ 仕上げ」を、画面の案内どおりに進めるだけで元の環境に戻せる。復元スクリプト `よみがえり.sh` から起動すると自動で始まる
@@ -32,7 +35,7 @@ Ubuntu を再インストールしたあとに、前のパソコンに入れて�
 [Releases](https://github.com/kenjiiida-commits/YomigaeriMado/releases) から `yomigaeri-mado_*_all.deb` をダウンロードして、次のコマンドを実行します。
 
 ```
-sudo apt install ./yomigaeri-mado_0.7.0_all.deb
+sudo apt install ./yomigaeri-mado_0.8.0_all.deb
 ```
 
 インストールすると、アプリメニューに「よみがえり窓」が表示されます。
@@ -61,7 +64,7 @@ yomigaeri-mado --restore リスト.json  # かんたん復元を始める
 
 ## 動作環境
 
-Ubuntu 26.04 LTS（Python 3 + PySide6）
+Ubuntu 26.04 LTS（Python 3 + PySide6）。Linux Mint・Kubuntu など Ubuntu 系のディストリでも使えます
 
 ## ライセンス
 

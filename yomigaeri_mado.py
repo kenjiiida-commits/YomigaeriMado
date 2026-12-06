@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.7.0
+よみがえり窓 (Yomigaeri-mado) v0.8.0
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -21,6 +21,10 @@ Ubuntu の再インストール後に、前のアプリをまとめて入れ直�
  14. Snap / Flatpak のアプリごとのデータの保存と、前回の書き出しとの違いの表示
  15. 窓シリーズ（作者の自作ソフト）を、カタログから最新版でまとめて入れる
  16. ブラウザのブックマーク（Firefox・Chrome など）の保存と復元
+ 17. 窓シリーズの新しいソフトを GitHub から自動で見つけてカタログに並べる
+ 18. 別のディストリ（Linux Mint・Kubuntu など）への引っ越し：Snap が使えなければ
+     Flatpak 版に置きかえ、KDE・Cinnamon の設定や fcitx5 の設定も保存する
+ 19. もじ窓との連携：復元の仕上げで日本語入力の設定をもじ窓に任せる
 
 コマンドで使う場合:
   yomigaeri-mado --export フォルダ   リストと復元スクリプトを書き出す（画面なし）
@@ -51,7 +55,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -296,15 +300,103 @@ def os_name():
     return "不明"
 
 
-def os_codename():
+def os_release():
+    info = {}
     try:
         with open("/etc/os-release", encoding="utf-8") as f:
             for line in f:
-                if line.startswith("VERSION_CODENAME="):
-                    return line.split("=", 1)[1].strip().strip('"')
+                if "=" in line:
+                    k, v = line.rstrip("\n").split("=", 1)
+                    info[k] = v.strip().strip('"')
     except Exception:
         pass
-    return ""
+    return info
+
+
+def os_codename():
+    """Ubuntu の版の名前。Linux Mint・KDE neon などでは、もとになった
+    Ubuntu の名前（UBUNTU_CODENAME）を返す（PPA はこちらを使うため）。"""
+    info = os_release()
+    return info.get("UBUNTU_CODENAME") or info.get("VERSION_CODENAME", "")
+
+
+def current_desktop():
+    """gnome / kde / cinnamon / mate / xfce / other"""
+    d = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    for key, name in (("gnome", "gnome"), ("ubuntu", "gnome"), ("kde", "kde"),
+                      ("cinnamon", "cinnamon"), ("mate", "mate"),
+                      ("xfce", "xfce"), ("unity", "gnome")):
+        if key in d:
+            return name
+    return "other"
+
+
+DESKTOP_NAME = {"gnome": "GNOME", "kde": "KDE Plasma", "cinnamon": "Cinnamon",
+                "mate": "MATE", "xfce": "Xfce", "other": "そのほか"}
+
+
+def snap_available():
+    return shutil.which("snap") is not None
+
+
+# Snap が使えないディストリ（Linux Mint など）で使う Flatpak 版
+SNAP_TO_FLATPAK = {
+    "vlc": "org.videolan.VLC", "code": "com.visualstudio.code",
+    "discord": "com.discordapp.Discord", "spotify": "com.spotify.Client",
+    "chromium": "org.chromium.Chromium", "thunderbird": "org.mozilla.Thunderbird",
+    "firefox": "org.mozilla.firefox", "telegram-desktop": "org.telegram.desktop",
+    "zoom-client": "us.zoom.Zoom", "obsidian": "md.obsidian.Obsidian",
+    "blender": "org.blender.Blender", "krita": "org.kde.krita",
+    "digikam": "org.kde.digikam", "audacity": "org.audacityteam.Audacity",
+    "android-studio": "com.google.AndroidStudio", "gimp": "org.gimp.GIMP",
+    "inkscape": "org.inkscape.Inkscape",
+    "onlyoffice-desktopeditors": "org.onlyoffice.desktopeditors",
+    "pinta": "com.github.PintaProject.Pinta", "shotcut": "org.shotcut.Shotcut",
+    "supertuxkart": "net.supertuxkart.SuperTuxKart",
+    "slack": "com.slack.Slack", "postman": "com.getpostman.Postman",
+    "steam": "com.valvesoftware.Steam", "dosbox-x": "com.dosbox_x.DOSBox-X",
+    "kdenlive": "org.kde.kdenlive", "handbrake": "fr.handbrake.ghb",
+    "obs-studio": "com.obsproject.Studio", "libreoffice": "org.libreoffice.LibreOffice",
+    "bitwarden": "com.bitwarden.desktop", "signal-desktop": "org.signal.Signal",
+    "skype": "com.skype.Client", "teams-for-linux": "com.github.IsmaelMartinez.teams_for_linux",
+    "duckstation-gpl": "org.duckstation.DuckStation",
+    "retroarch": "org.libretro.RetroArch", "mame": "org.mamedev.MAME",
+}
+# Snap 専用の土台・ストアなど（入れ直す必要がないもの）
+SNAP_ONLY = {"snap-store", "snapd-desktop-integration", "firmware-updater",
+             "desktop-security-center", "prompting-client"}
+
+
+def adapt_for_system(items):
+    """今のパソコンで使えない入れ方を、使える入れ方に置きかえる。
+    (items, 置きかえた数, 使えない数)"""
+    if snap_available():
+        return items, 0, 0
+    have = {(i["kind"], i["name"]) for i in items}
+    out, conv, bad = [], 0, 0
+    for it in items:
+        if it["kind"] != "snap":
+            out.append(it)
+            continue
+        if it["name"] in SNAP_ONLY:
+            continue
+        fid = SNAP_TO_FLATPAK.get(it["name"])
+        if fid:
+            if ("flatpak", fid) not in have:
+                new = {k: v for k, v in it.items()
+                       if k not in ("kind", "name", "channel", "classic")}
+                new.update({"kind": "flatpak", "name": fid, "origin": "flathub",
+                            "from_snap": it["name"]})
+                out.append(new)
+                have.add(("flatpak", fid))
+            conv += 1
+        else:
+            it = dict(it)
+            it["unavailable"] = ("このディストリでは Snap が使えません"
+                                 "（Flatpak 版が見つかりません）")
+            out.append(it)
+            bad += 1
+    return out, conv, bad
 
 
 def collect_items():
@@ -334,8 +426,51 @@ def load_catalog():
     with open(CATALOG_PATH, encoding="utf-8") as f:
         data = json.load(f)
     items = [i for i in data["items"] if i.get("kind") in KIND_LABEL]
+    auto = data.get("auto_series")
+    if auto:
+        items += discover_series(auto, {i.get("repo", "").lower() for i in items})
     items, missing = resolve_github_names(items)
     return [i for i in items if i.get("name")], missing
+
+
+def github_user_repos(user, timeout=8):
+    """GitHub の作者の公開リポジトリ（1日1回だけ問い合わせて覚えておく）。"""
+    cfg = load_config()
+    cache = cfg.get("series_cache", {})
+    now = datetime.datetime.now().timestamp()
+    if cache.get("user") == user and now - cache.get("time", 0) < 86400:
+        return cache.get("repos", [])
+    req = urllib.request.Request(
+        f"https://api.github.com/users/{user}/repos?per_page=100&type=owner",
+        headers={"Accept": "application/vnd.github+json",
+                 "User-Agent": "yomigaeri-mado"})
+    try:
+        data = json.load(urllib.request.urlopen(req, timeout=timeout))
+    except Exception:
+        return cache.get("repos", [])
+    repos = [{"full_name": r["full_name"], "description": r.get("description") or ""}
+             for r in data if not r.get("fork") and not r.get("archived")
+             and not r.get("private")]
+    cfg = load_config()
+    cfg["series_cache"] = {"user": user, "time": now, "repos": repos}
+    save_config(cfg)
+    return repos
+
+
+def discover_series(auto, known):
+    """カタログにまだ書いていない窓シリーズを、GitHub から見つけて項目にする。"""
+    out = []
+    for r in github_user_repos(auto["user"]):
+        if r["full_name"].lower() in known:
+            continue
+        desc = r["description"]
+        m = re.match(r"\s*([^：:]{1,30})[：:]\s*(.*)", desc)
+        label, rest = (m.group(1).strip(), m.group(2).strip()) if m else \
+            (r["full_name"].split("/")[1], desc)
+        out.append({"kind": "github", "repo": r["full_name"], "label": label,
+                    "desc": rest, "category": auto["category"],
+                    "sets": [auto["set"]], "auto": True})
+    return out
 
 
 def github_deb_package(repo, timeout=8):
@@ -373,7 +508,7 @@ def resolve_github_names(items):
         pkg = cache.get(i["repo"])
         if pkg:
             i["name"] = pkg
-        else:
+        elif not i.get("auto"):      # 自動で見つけたものは、DEB がなければ黙って外す
             missing.append(i.get("label") or i["repo"])
     return items, missing
 
@@ -460,7 +595,18 @@ DESKTOP_GROUPS = [
     ("端末", ["/org/gnome/terminal/"], []),
     ("GNOME 拡張機能のオン・オフ", [], ["/org/gnome/shell/enabled-extensions",
                                   "/org/gnome/shell/disabled-extensions"]),
+    ("Cinnamon の設定（パネル・テーマ・ショートカット）", ["/org/cinnamon/"], []),
+    ("Nemo（Cinnamon のファイル）", ["/org/nemo/"], []),
 ]
+# 設定がどのデスクトップのものか（書いていないものは GNOME 用）
+GROUP_DESKTOP = {"端末": "any",
+                 "Cinnamon の設定（パネル・テーマ・ショートカット）": "cinnamon",
+                 "Nemo（Cinnamon のファイル）": "cinnamon"}
+
+
+def group_fits(label, desktop=None):
+    want = GROUP_DESKTOP.get(label, "gnome")
+    return want == "any" or want == (desktop or current_desktop())
 
 
 def collect_desktop():
@@ -539,6 +685,13 @@ DATA_CANDIDATES = [
      [".bashrc", ".profile", ".bash_aliases", ".inputrc"], True),
     ("Git の設定", [".gitconfig"], True),
     ("よみがえり窓の設定", [".config/yomigaeri-mado"], True),
+    ("KDE Plasma の設定（見た目・パネル・ショートカット）",
+     [".config/kdeglobals", ".config/kwinrc", ".config/plasmarc",
+      ".config/plasma-org.kde.plasma.desktop-appletsrc", ".config/plasmashellrc",
+      ".config/kglobalshortcutsrc", ".config/khotkeysrc", ".config/kxkbrc",
+      ".config/kcminputrc", ".config/dolphinrc", ".config/konsolerc",
+      ".local/share/konsole"], True),
+    ("fcitx5 の日本語入力の設定", [".config/fcitx5"], True),
 ]
 WALLPAPER_LABEL = "壁紙の画像"
 # 安全のため、バックアップに入れないもの
@@ -1145,6 +1298,44 @@ def restore_bookmarks(saved, labels):
     return results
 
 
+# ------------------------------------------------- もじ窓との連携
+MOJI_REPO = "kenjiiida-commits/MojiMado"
+JP_INPUT_PKGS = ("ibus-mozc", "fcitx5-mozc", "mozc-utils-gui", "fcitx-mozc",
+                 "ibus-anthy", "fcitx5-anthy")
+
+
+def installed_mado(repo):
+    """GitHub の repo から入れた窓シリーズのパッケージ名（入っていなければ ""）。"""
+    out = run(["dpkg-query", "-W", "-f=${Package}\t${Homepage}\t${db:Status-Status}\n"])
+    key = "/" + repo.split("/")[1].lower()
+    for line in out.splitlines():
+        cols = line.split("\t")
+        if len(cols) == 3 and cols[2] == "installed" and \
+                cols[1].lower().rstrip("/").endswith(key):
+            return cols[0]
+    return ""
+
+
+def launch_package(pkg):
+    """パッケージに入っているアプリを開く。開けたら True。"""
+    for line in run(["dpkg", "-L", pkg]).splitlines():
+        if line.startswith("/usr/share/applications/") and line.endswith(".desktop"):
+            if shutil.which("gio"):
+                subprocess.Popen(["gio", "launch", line])
+                return True
+    exe = shutil.which(pkg)
+    if exe:
+        subprocess.Popen([exe])
+        return True
+    return False
+
+
+def needs_japanese_input(items):
+    """日本語入力の設定が要りそうか（日本語入力を使っていた、または GNOME 以外）。"""
+    return current_desktop() != "gnome" or any(
+        i.get("name") in JP_INPUT_PKGS for i in items)
+
+
 # ------------------------------------------------------- 書き出し・復元スクリプト
 RESTORE_TEMPLATE = r'''#!/bin/bash
 # よみがえり窓 復元スクリプト（@CREATED@ 作成）
@@ -1230,6 +1421,7 @@ def new_meta():
         "hostname": platform.node(),
         "os": os_name(),
         "codename": os_codename(),
+        "desktop": current_desktop(),
     }
 
 
@@ -1339,6 +1531,9 @@ def next_auto_export():
 # ------------------------------------------------- インストール後の設定（ユーザー）
 def mozc_input():
     """GNOME の入力ソースに Mozc を追加する（すでにあれば何もしない）。"""
+    if current_desktop() != "gnome":
+        return False, ("GNOME 以外のデスクトップでは自動で設定できません。"
+                       "仕上げの「日本語入力を設定する（もじ窓）」を使ってください")
     key = ["org.gnome.desktop.input-sources", "sources"]
     cur = run(["gsettings", "get"] + key).strip()
     if not cur:
@@ -1721,8 +1916,10 @@ def run_gui(open_path=None, wizard=False):
             if self.info.get("desktop"):
                 v.addWidget(QLabel("<b>デスクトップの設定</b>"))
                 for label in self.info["desktop"]:
-                    cb = QCheckBox(label)
-                    cb.setChecked(True)
+                    fits = group_fits(label)
+                    cb = QCheckBox(label + ("" if fits else
+                                            "　（今のデスクトップでは使われません）"))
+                    cb.setChecked(fits)
                     self.desk[label] = cb
                     v.addWidget(cb)
             self.data = {}
@@ -1951,9 +2148,14 @@ def run_gui(open_path=None, wizard=False):
             self.final.setTextInteractionFlags(Qt.TextSelectableByMouse)
             l3.addWidget(self.final)
             l3.addStretch(1)
+            self.b_moji = QPushButton("日本語入力を設定する（もじ窓）")
+            self.b_moji.clicked.connect(self.do_moji)
+            self.b_moji.setVisible(needs_japanese_input(win.items))
+            l3.addWidget(self.b_moji, 0, Qt.AlignLeft)
             self.b_logout = QPushButton("今すぐログアウトする")
             self.b_logout.clicked.connect(self.do_logout)
             l3.addWidget(self.b_logout, 0, Qt.AlignLeft)
+            self.moji_proc = None
             self.stack.addWidget(p3)
 
             # --- 下のボタン
@@ -2150,13 +2352,72 @@ def run_gui(open_path=None, wizard=False):
                       != "インストール済み"]
             if manual:
                 t += "<br>手動で入れるもの：" + "、".join(manual)
+            unav = [i.get("label") or i["name"] for i in self.win.items
+                    if i.get("unavailable")]
+            if unav:
+                t += ("<br>このディストリでは入れられないもの（Snap 専用）：" +
+                      "、".join(unav) + "<br>　（似たソフトは「定番カタログ」で探せます）")
             t += ("<br><br><b>最後に、一度ログアウトしてログインし直してください。</b><br>"
                   "壁紙やドック、日本語入力などの設定が、すべて反映されます。")
             self.final.setText(t)
 
+        def do_moji(self):
+            pkg = installed_mado(MOJI_REPO)
+            if pkg:
+                if not launch_package(pkg):
+                    QMessageBox.information(self, APP_NAME,
+                                            "もじ窓を開けませんでした。アプリの一覧から開いてください。")
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                pkg = github_deb_package(MOJI_REPO)
+            finally:
+                QApplication.restoreOverrideCursor()
+            if not pkg:
+                msg = "もじ窓がまだ公開されていないか、インターネットにつながっていません。"
+                if current_desktop() == "gnome":
+                    ok, m = mozc_input()
+                    msg += f"\n代わりに、Mozc を入力ソースに追加しました：{m}" if ok else ""
+                QMessageBox.information(self, APP_NAME, msg)
+                return
+            ans = QMessageBox.question(
+                self, APP_NAME, "日本語入力の設定を手伝う「もじ窓」を入れて開きます。\n"
+                "パスワードを聞かれます。よろしいですか？")
+            if ans != QMessageBox.Yes:
+                return
+            work = tempfile.mkdtemp(prefix="yomigaeri_moji_")
+            os.chmod(work, 0o755)
+            fetcher = os.path.join(work, "fetch.py")
+            with open(fetcher, "w", encoding="utf-8") as f:
+                f.write(GITHUB_FETCHER)
+            script = os.path.join(work, "install.sh")
+            with open(script, "w", encoding="utf-8") as f:
+                f.write(build_install_script(
+                    [{"kind": "github", "name": pkg, "repo": MOJI_REPO}],
+                    fetcher, work))
+            self.b_moji.setEnabled(False)
+            self.b_moji.setText("もじ窓を入れています…")
+            self.moji_proc = QProcess(self)
+
+            def done(_code, _st):
+                shutil.rmtree(work, ignore_errors=True)
+                self.b_moji.setEnabled(True)
+                self.b_moji.setText("日本語入力を設定する（もじ窓）")
+                p = installed_mado(MOJI_REPO) or pkg
+                if not launch_package(p):
+                    QMessageBox.information(self, APP_NAME,
+                                            "もじ窓を入れられませんでした。もう一度押してください。")
+            self.moji_proc.finished.connect(done)
+            self.moji_proc.start("pkexec", ["/bin/bash", script])
+
         def do_logout(self):
             if shutil.which("gnome-session-quit"):
                 QProcess.startDetached("gnome-session-quit", ["--logout"])
+            elif shutil.which("qdbus") and current_desktop() == "kde":
+                QProcess.startDetached("qdbus", ["org.kde.ksmserver", "/KSMServer",
+                                                 "logout", "1", "0", "0"])
+            elif shutil.which("cinnamon-session-quit"):
+                QProcess.startDetached("cinnamon-session-quit", ["--logout"])
             else:
                 QMessageBox.information(self, APP_NAME,
                                         "右上のメニューからログアウトしてください。")
@@ -2348,7 +2609,10 @@ def run_gui(open_path=None, wizard=False):
         def set_row(self, r, it, installed):
             kind, name = it["kind"], it["name"]
             chk = QTableWidgetItem()
-            if kind == "deb-local":
+            if it.get("unavailable") and not installed:
+                chk.setFlags(Qt.ItemIsEnabled)
+                state = "入れられません"
+            elif kind == "deb-local":
                 chk.setFlags(Qt.ItemIsEnabled)
                 state = ("インストール済み" if installed else
                          "GitHub の場所を設定してください")
@@ -2373,6 +2637,10 @@ def run_gui(open_path=None, wizard=False):
                 name_item.setToolTip("ダブルクリックで GitHub の場所を変更できます")
             self.table.setItem(r, COL_NAME, name_item)
             desc = it.get("desc", "")
+            if it.get("from_snap"):
+                desc = f"（Snap の {it['from_snap']} の代わりの Flatpak 版）" + desc
+            if it.get("unavailable") and not installed:
+                desc = it["unavailable"] + ("　" + desc if desc else "")
             act = POST_USER.get((kind, name))
             if act:
                 desc += ("　" if desc else "") + f"［後で {POST_USER_LABEL[act]}］"
@@ -2648,11 +2916,24 @@ def run_gui(open_path=None, wizard=False):
                 QMessageBox.critical(self, APP_NAME,
                                      f"リストを読み込めませんでした。\n{e}")
                 return
+            items, conv, bad = adapt_for_system(items)
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 self.fill_table(items, "list")
             finally:
                 QApplication.restoreOverrideCursor()
+            self.adapt_note = ""
+            if conv or bad:
+                self.adapt_note = (
+                    f"\nこのパソコンでは Snap が使えないので、{conv} 個を Flatpak 版に"
+                    f"置きかえました。" + (f"{bad} 個は代わりが見つからず、入れられません。"
+                                     if bad else ""))
+            old_desk = data.get("desktop", "")
+            if old_desk and old_desk != current_desktop():
+                self.adapt_note += (
+                    f"\n前のパソコンは {DESKTOP_NAME.get(old_desk, old_desk)}、今は "
+                    f"{DESKTOP_NAME.get(current_desktop())} です。デスクトップの設定は、"
+                    "今のデスクトップで使えるものだけ戻します。")
             self.list_path = path
             self.dirty = False
             self.list_meta = {k: data.get(k, "?")
@@ -2666,7 +2947,8 @@ def run_gui(open_path=None, wizard=False):
                 "いらないものはチェックをはずして「③」を押してください。"
                 + ("\nインストールが終わったら「設定とデータを戻す…」で、"
                    "デスクトップの設定と個人データも戻せます。"
-                   if os.path.exists(companion_paths(path)[0]) else ""))
+                   if os.path.exists(companion_paths(path)[0]) else "")
+                + self.adapt_note)
 
         # ---- 定番カタログ
         def open_catalog(self):
@@ -2683,6 +2965,7 @@ def run_gui(open_path=None, wizard=False):
                                      f"カタログを読み込めませんでした。\n{e}")
                 return
             QApplication.restoreOverrideCursor()
+            items, _conv, _bad = adapt_for_system(items)
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 self.fill_table(items, "catalog")
