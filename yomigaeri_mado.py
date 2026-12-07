@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.8.0
+よみがえり窓 (Yomigaeri-mado) v0.8.1
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -55,7 +55,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -82,11 +82,22 @@ KIND_LABEL = {
 
 # Snap の「土台」部品（アプリではないので書き出さない）
 SNAP_SKIP_NOTES = ("base", "snapd", "core", "gadget", "kernel")
-SNAP_SKIP_NAMES = ("bare", "snapd")
+SNAP_SKIP_NAMES = ("bare", "snapd", "snap-store", "snapd-desktop-integration",
+                   "firmware-updater", "desktop-security-center",
+                   "prompting-client", "gtk-common-themes",
+                   "hunspell-dictionaries")
+# ほかの Snap の部品として自動で入るもの（gnome-46-2404, kf6-core24, mesa-2404 など）
+SNAP_SKIP_RE = re.compile(
+    r"^(gnome-(\d|core)|kf\d-core|mesa-|ffmpeg-\d|lxqt-support|qt\d+-core|"
+    r"kde-(frameworks|qt)|gtk\d?-common|wine-platform|core-|cups-|pipewire-)")
 
 # apt で「自分で入れた」とみなさないもの（カーネルなど）
-APT_SKIP_PREFIX = ("linux-image", "linux-headers", "linux-modules",
-                   "linux-generic", "linux-firmware", "linux-signed",
+APT_SKIP_PREFIX = (# カーネルや起動の部品（新しい Ubuntu では版が変わる）
+                   "linux-", "grub-", "shim-", "efibootmgr",
+                   # インストーラーが入れる中国語・韓国語などの入力の部品
+                   "ibus-table-", "ibus-chewing", "ibus-libpinyin", "ibus-hangul",
+                   "ibus-unikey", "ibus-m17n", "libchewing", "libpinyin",
+                   "libopencc", "libm17n", "m17n-db", "libmarisa", "libotf",
                    # 言語の設定で自動的に入るもの
                    "language-pack-", "libreoffice-l10n-", "libreoffice-help-",
                    "hunspell-", "hyphen-", "mythes-", "gnome-user-docs-",
@@ -178,7 +189,7 @@ def list_snaps():
         if len(cols) < 6:
             continue
         name, tracking, notes = cols[0], cols[3], cols[5]
-        if name in SNAP_SKIP_NAMES:
+        if name in SNAP_SKIP_NAMES or SNAP_SKIP_RE.match(name):
             continue
         if any(n in notes.split(",") for n in SNAP_SKIP_NOTES):
             continue
@@ -694,6 +705,11 @@ DATA_CANDIDATES = [
     ("fcitx5 の日本語入力の設定", [".config/fcitx5"], True),
 ]
 WALLPAPER_LABEL = "壁紙の画像"
+# この印のファイルがあるときだけ保存するもの（GNOME で Dolphin だけ使う場合など）
+DATA_REQUIRES = {
+    "KDE Plasma の設定（見た目・パネル・ショートカット）":
+        ".config/plasma-org.kde.plasma.desktop-appletsrc",
+}
 # 安全のため、バックアップに入れないもの
 DATA_FORBIDDEN = (".ssh", ".gnupg", ".local/share/keyrings", ".pki",
                   ".password-store", ".mozilla", ".config/google-chrome",
@@ -736,6 +752,9 @@ def data_selection(cfg=None):
     out = []
     for label, rels, default in DATA_CANDIDATES:
         if not choice.get(label, default):
+            continue
+        need = DATA_REQUIRES.get(label)
+        if need and not os.path.exists(os.path.join(home, need)):
             continue
         ex = [r for r in rels if os.path.exists(os.path.join(home, r))]
         if ex:
@@ -1786,6 +1805,9 @@ def run_gui(open_path=None, wizard=False):
             self.boxes = {}
             for label, rels, default in DATA_CANDIDATES:
                 ex = [r for r in rels if os.path.exists(os.path.join(home, r))]
+                need = DATA_REQUIRES.get(label)
+                if need and not os.path.exists(os.path.join(home, need)):
+                    ex = []
                 size = sum(path_size(os.path.join(home, r)) for r in ex)
                 cb = QCheckBox(f"{label}　（{human_size(size)}）" if ex
                                else f"{label}　（見つかりません）")
