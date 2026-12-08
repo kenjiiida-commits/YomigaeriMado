@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.8.1
+よみがえり窓 (Yomigaeri-mado) v0.9.0
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -25,6 +25,8 @@ Ubuntu の再インストール後に、前のアプリをまとめて入れ直�
  18. 別のディストリ（Linux Mint・Kubuntu など）への引っ越し：Snap が使えなければ
      Flatpak 版に置きかえ、KDE・Cinnamon の設定や fcitx5 の設定も保存する
  19. もじ窓との連携：復元の仕上げで日本語入力の設定をもじ窓に任せる
+ 20. 大事なファイル（Android の鍵 .jks など）を外付け HDD・USB に確実にコピーし、
+     再インストール後に元の場所へ戻す
 
 コマンドで使う場合:
   yomigaeri-mado --export フォルダ   リストと復元スクリプトを書き出す（画面なし）
@@ -39,6 +41,7 @@ import ast
 import base64
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import platform
@@ -55,7 +58,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.9.0"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -1355,6 +1358,234 @@ def needs_japanese_input(items):
         i.get("name") in JP_INPUT_PKGS for i in items)
 
 
+# ------------------------------------------------- 大事なファイル
+# Android アプリの鍵（.jks）のように、なくすと取り返しのつかないファイルを
+# 外付け HDD・USB にコピーして、再インストール後に元の場所へ戻す。
+IMPORTANT_LABEL = "大事なファイル"
+KEY_PATTERNS = (".jks", ".keystore", ".p12", ".pfx")
+KEY_NAMES = ("key.properties",)
+SCAN_SKIP = {".cache", "node_modules", ".gradle", "build", ".dart_tool",
+             ".pub-cache", "snap", ".git", ".venv", "venv", "__pycache__",
+             ".var", ".mozilla", ".android", ".local", ".npm", ".cargo",
+             ".rustup", ".steam", "Trash", ".thumbnails", "flutter"}
+SENSITIVE_HINT = (".jks", ".keystore", ".p12", ".pfx", "key.properties",
+                  ".ssh", ".gnupg", ".pem", ".key")
+
+
+def important_dirname():
+    return f"よみがえり大事なファイル_{platform.node()}"
+
+
+def important_cfg(cfg=None):
+    cfg = cfg if cfg is not None else load_config()
+    d = cfg.get("important", {})
+    return {"paths": d.get("paths", []), "dest": d.get("dest", ""),
+            "auto": d.get("auto", True), "last": d.get("last", "")}
+
+
+def save_important_cfg(imp):
+    cfg = load_config()
+    cfg["important"] = imp
+    save_config(cfg)
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def scan_key_files(limit_sec=30):
+    """ホームフォルダから、鍵らしいファイルを探す（ホームからの相対パス）。"""
+    home = os.path.expanduser("~")
+    found = []
+    start = datetime.datetime.now().timestamp()
+    for root, dirs, files in os.walk(home):
+        dirs[:] = [d for d in dirs if d not in SCAN_SKIP]
+        for f in files:
+            if f.lower().endswith(KEY_PATTERNS) or f in KEY_NAMES:
+                p = os.path.join(root, f)
+                if not os.path.islink(p):
+                    found.append(os.path.relpath(p, home))
+        if datetime.datetime.now().timestamp() - start > limit_sec:
+            break
+    return sorted(found)
+
+
+def looks_sensitive(rel):
+    r = rel.lower()
+    return any(h in r for h in SENSITIVE_HINT)
+
+
+def _important_files(rel):
+    """登録した1つ（ファイルかフォルダ）に含まれるファイル（ホームからの相対）。"""
+    home = os.path.expanduser("~")
+    src = os.path.join(home, rel)
+    if os.path.isfile(src):
+        return [rel]
+    out = []
+    for root, dirs, files in os.walk(src):
+        dirs[:] = [d for d in dirs if d not in (".git", "build", ".gradle",
+                                               ".dart_tool", "__pycache__")]
+        for f in files:
+            p = os.path.join(root, f)
+            if os.path.isfile(p) and not os.path.islink(p):
+                out.append(os.path.relpath(p, home))
+    return out
+
+
+def backup_important(dest, paths=None):
+    """大事なファイルを dest にコピーして、中身が同じかを確かめる。
+    (成功したファイル数, 失敗の行, 説明)"""
+    imp = important_cfg()
+    paths = imp["paths"] if paths is None else paths
+    home = os.path.expanduser("~")
+    if not paths:
+        return 0, [], "大事なファイルが登録されていません"
+    if not dest or not os.path.isdir(dest):
+        return 0, [f"保存先が見つかりません（外付け HDD・USB を挿していますか？）: {dest}"], ""
+    root = os.path.join(dest, important_dirname())
+    files_root = os.path.join(root, "files")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    old_root = os.path.join(root, "old", stamp)
+    entries, ok, bad = [], 0, []
+    for rel in paths:
+        if not os.path.exists(os.path.join(home, rel)):
+            bad.append(f"見つかりません: ~/{rel}")
+            continue
+        recs = []
+        for frel in _important_files(rel):
+            src = os.path.join(home, frel)
+            dst = os.path.join(files_root, frel)
+            try:
+                sha = sha256_of(src)
+                if os.path.exists(dst):
+                    if sha256_of(dst) == sha:
+                        recs.append({"path": frel, "sha256": sha,
+                                     "size": os.path.getsize(src)})
+                        ok += 1
+                        continue
+                    # 前の版は old/日時/ に残す（上書きで失わないため）
+                    keep = os.path.join(old_root, frel)
+                    os.makedirs(os.path.dirname(keep), exist_ok=True)
+                    shutil.move(dst, keep)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                if sha256_of(dst) != sha:
+                    raise OSError("コピーした中身が元と違います")
+                recs.append({"path": frel, "sha256": sha, "size": os.path.getsize(src)})
+                ok += 1
+            except Exception as e:
+                bad.append(f"~/{frel}: {e}")
+        entries.append({"path": rel, "type": "dir" if os.path.isdir(
+            os.path.join(home, rel)) else "file", "files": recs})
+    manifest = {"format": 1, "app": f"{APP_NAME} {APP_VERSION}",
+                "created": datetime.datetime.now().isoformat(timespec="seconds"),
+                "hostname": platform.node(), "home": home, "entries": entries}
+    os.makedirs(root, exist_ok=True)
+    tmp = os.path.join(root, "manifest.json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, os.path.join(root, "manifest.json"))
+    # 中身の説明（USB を見た人が分かるように）
+    with open(os.path.join(root, "はじめに読んでください.txt"), "w", encoding="utf-8") as f:
+        f.write("よみがえり窓でバックアップした大事なファイルです。\n"
+                "files/ の中が、ホームフォルダと同じ並びになっています。\n"
+                "old/ には、上書きする前の古い版が日時ごとに残っています。\n"
+                "鍵ファイル（.jks など）は、なくしたり他人に渡したりしないでください。\n")
+    stampj = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    imp = important_cfg()
+    imp["last"] = f"{stampj} {ok} 個" + (f"（失敗 {len(bad)}）" if bad else "（確認済み）")
+    save_important_cfg(imp)
+    return ok, bad, root
+
+
+def find_important_backups(extra=()):
+    """挿してある外付け HDD・USB などから、大事なファイルのバックアップを探す。"""
+    user = os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+    bases = [f"/media/{user}", "/run/media/" + user, "/mnt", os.path.expanduser("~")]
+    bases += [b for b in extra if b]
+    found = []
+    for b in bases:
+        if not os.path.isdir(b):
+            continue
+        cands = [b]
+        try:
+            cands += [os.path.join(b, d) for d in os.listdir(b)
+                      if os.path.isdir(os.path.join(b, d))]
+        except OSError:
+            pass
+        for c in cands:
+            try:
+                for d in os.listdir(c):
+                    if d.startswith("よみがえり大事なファイル_") and \
+                            os.path.isfile(os.path.join(c, d, "manifest.json")):
+                        p = os.path.join(c, d)
+                        if p not in found:
+                            found.append(p)
+            except OSError:
+                pass
+    return found
+
+
+def important_status(root):
+    """バックアップの中身と、今のパソコンの状態をくらべる。
+    [(登録したもの, [(ファイル, 状態)])]  状態: same / differ / missing / broken"""
+    with open(os.path.join(root, "manifest.json"), encoding="utf-8") as f:
+        man = json.load(f)
+    home = os.path.expanduser("~")
+    out = []
+    for e in man.get("entries", []):
+        files = []
+        for r in e.get("files", []):
+            b = os.path.join(root, "files", r["path"])
+            dst = os.path.join(home, r["path"])
+            if not os.path.isfile(b) or sha256_of(b) != r["sha256"]:
+                st = "broken"
+            elif not os.path.exists(dst):
+                st = "missing"
+            elif sha256_of(dst) == r["sha256"]:
+                st = "same"
+            else:
+                st = "differ"
+            files.append((r["path"], st))
+        out.append((e["path"], files))
+    return man, out
+
+
+def restore_important(root, rels):
+    """選んだものを元の場所へ戻す。今あって中身が違うファイルは .yomigaeri-old に残す。"""
+    man, status = important_status(root)
+    home = os.path.expanduser("~")
+    done, kept, bad = 0, 0, []
+    for rel, files in status:
+        if rel not in rels:
+            continue
+        for frel, st in files:
+            src = os.path.join(root, "files", frel)
+            dst = os.path.join(home, frel)
+            if st == "same":
+                done += 1
+                continue
+            if st == "broken":
+                bad.append(f"~/{frel}: バックアップが壊れています")
+                continue
+            try:
+                if st == "differ":
+                    shutil.copy2(dst, dst + ".yomigaeri-old")
+                    kept += 1
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(src, dst)
+                if sha256_of(dst) != sha256_of(src):
+                    raise OSError("戻したファイルの中身が違います")
+                done += 1
+            except Exception as e:
+                bad.append(f"~/{frel}: {e}")
+    return done, kept, bad
+
+
 # ------------------------------------------------------- 書き出し・復元スクリプト
 RESTORE_TEMPLATE = r'''#!/bin/bash
 # よみがえり窓 復元スクリプト（@CREATED@ 作成）
@@ -1467,6 +1698,15 @@ def cli_export(folder):
             extra = export_extras(path)
         except Exception as e:
             extra = f"設定・データは失敗: {e}"
+        imp = important_cfg()
+        if imp["auto"] and imp["paths"] and imp["dest"]:
+            ok, bad, _r = backup_important(imp["dest"])
+            extra += f" / 大事なファイル {ok} 個" + (f"（失敗 {len(bad)}）" if bad else "")
+            if bad:
+                notify("よみがえり窓：大事なファイルをバックアップできませんでした",
+                       bad[0] + "　外付け HDD・USB を挿して、「大事なファイル…」から"
+                       "「今すぐバックアップ」を押してください。")
+        cfg = load_config()
         cfg["last_export"] = f"{stamp} 成功（{len(items)} 個 / {extra}）"
         cfg["last_success"] = datetime.datetime.now().isoformat(timespec="seconds")
         save_config(cfg)
@@ -1698,7 +1938,7 @@ def run_gui(open_path=None, wizard=False):
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
         QAbstractItemView, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView, QInputDialog,
-        QLabel, QLineEdit, QListWidget, QMainWindow, QScrollArea, QStackedWidget,
+        QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QScrollArea, QStackedWidget,
         QSpinBox, QTextBrowser, QMessageBox, QPlainTextEdit,
         QProgressBar, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
         QToolBar, QVBoxLayout, QWidget,
@@ -2160,6 +2400,11 @@ def run_gui(open_path=None, wizard=False):
             self.restore_label = QLabel()
             self.restore_label.setWordWrap(True)
             l2.addWidget(self.restore_label)
+            b_imp = QPushButton("🔑 大事なファイル（鍵など）も戻す…")
+            b_imp.clicked.connect(lambda: RestoreImportantDialog(
+                self, [os.path.dirname(win.list_path)]).exec())
+            b_imp.setVisible(bool(find_important_backups([os.path.dirname(win.list_path)])))
+            l2.addWidget(b_imp, 0, Qt.AlignLeft)
             self.stack.addWidget(p2)
 
             # --- 3 仕上げ
@@ -2456,6 +2701,282 @@ def run_gui(open_path=None, wizard=False):
                 pass
             ev.accept()
 
+    class ImportantDialog(QDialog):
+        """大事なファイル（Android の鍵など）を外付け HDD・USB にバックアップする。"""
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.setWindowTitle("大事なファイルのバックアップ")
+            self.imp = important_cfg()
+            v = QVBoxLayout(self)
+            lab = QLabel(
+                "なくすと取り返しのつかないファイル（Android アプリの鍵 .jks、"
+                "key.properties など）を、外付け HDD や USB メモリにコピーします。<br>"
+                "コピーしたあと、中身が元と同じかを確かめます。"
+                "再インストールのあとは「バックアップから戻す…」で元の場所に戻せます。")
+            lab.setWordWrap(True)
+            v.addWidget(lab)
+            v.addWidget(QLabel("<b>バックアップするもの</b>（ホームフォルダの中）"))
+            self.list = QListWidget()
+            v.addWidget(self.list, 1)
+            for rel in self.imp["paths"]:
+                self._add_row(rel)
+            row = QHBoxLayout()
+            for text, slot in (("🔍 鍵ファイルを探す", self.scan),
+                               ("ファイルを追加…", self.add_file),
+                               ("フォルダを追加…", self.add_folder),
+                               ("選んだものを外す", self.remove)):
+                b = QPushButton(text)
+                b.clicked.connect(slot)
+                row.addWidget(b)
+            v.addLayout(row)
+            v.addWidget(QLabel("<b>保存先</b>（外付け HDD・USB メモリがおすすめ）"))
+            row2 = QHBoxLayout()
+            self.dest = QLineEdit(self.imp["dest"])
+            self.dest.setPlaceholderText("例：/media/iida/USB メモリの名前")
+            b = QPushButton("選ぶ…")
+            b.clicked.connect(self.pick_dest)
+            row2.addWidget(self.dest, 1)
+            row2.addWidget(b)
+            v.addLayout(row2)
+            self.auto = QCheckBox("自動書き出しのときに、保存先がつながっていれば一緒にバックアップする")
+            self.auto.setChecked(self.imp["auto"])
+            v.addWidget(self.auto)
+            self.result = QLabel(f"前回：{self.imp['last'] or 'まだありません'}")
+            self.result.setWordWrap(True)
+            self.result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            v.addWidget(self.result)
+            row3 = QHBoxLayout()
+            b_now = QPushButton("今すぐバックアップ")
+            b_now.setStyleSheet("font-weight: bold; padding: 6px 14px;")
+            b_now.clicked.connect(self.backup_now)
+            b_res = QPushButton("バックアップから戻す…")
+            b_res.clicked.connect(lambda: RestoreImportantDialog(
+                self, [self.dest.text().strip()]).exec())
+            b_close = QPushButton("閉じる")
+            b_close.clicked.connect(self.accept)
+            row3.addWidget(b_now)
+            row3.addWidget(b_res)
+            row3.addStretch(1)
+            row3.addWidget(b_close)
+            v.addLayout(row3)
+            self.resize(640, 560)
+
+        def _add_row(self, rel):
+            home = os.path.expanduser("~")
+            p = os.path.join(home, rel)
+            size = human_size(path_size(p)) if os.path.exists(p) else "見つかりません"
+            icon = "🔑 " if looks_sensitive(rel) else ("📁 " if os.path.isdir(p) else "📄 ")
+            it = QListWidgetItem(icon +
+                                 f"~/{rel}　（{size}）")
+            it.setData(Qt.UserRole, rel)
+            self.list.addItem(it)
+
+        def paths(self):
+            return [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+
+        def _add(self, path):
+            home = os.path.expanduser("~")
+            if not path:
+                return
+            path = os.path.abspath(path)
+            if not path.startswith(home + "/"):
+                QMessageBox.warning(self, APP_NAME, "ホームフォルダの中から選んでください。")
+                return
+            rel = os.path.relpath(path, home)
+            if rel in self.paths():
+                return
+            size = path_size(path)
+            if size > 2 * 1024 ** 3:
+                ans = QMessageBox.question(
+                    self, APP_NAME, f"{human_size(size)} あります。とても大きいですが追加しますか？")
+                if ans != QMessageBox.Yes:
+                    return
+            self._add_row(rel)
+            self.save()
+
+        def add_file(self):
+            self._add(QFileDialog.getOpenFileName(
+                self, "バックアップするファイル", os.path.expanduser("~"))[0])
+
+        def add_folder(self):
+            self._add(QFileDialog.getExistingDirectory(
+                self, "バックアップするフォルダ", os.path.expanduser("~")))
+
+        def remove(self):
+            for it in self.list.selectedItems():
+                self.list.takeItem(self.list.row(it))
+            self.save()
+
+        def scan(self):
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                found = [r for r in scan_key_files() if r not in self.paths()]
+            finally:
+                QApplication.restoreOverrideCursor()
+            if not found:
+                QMessageBox.information(self, APP_NAME,
+                                        "新しい鍵ファイルは見つかりませんでした。")
+                return
+            d = QDialog(self)
+            d.setWindowTitle("見つかった鍵ファイル")
+            dv = QVBoxLayout(d)
+            dv.addWidget(QLabel("バックアップに加えるものにチェックを入れてください。"))
+            boxes = []
+            for r in found:
+                cb = QCheckBox("~/" + r)
+                cb.setChecked(True)
+                boxes.append((r, cb))
+                dv.addWidget(cb)
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+            bb.accepted.connect(d.accept)
+            bb.rejected.connect(d.reject)
+            dv.addWidget(bb)
+            if d.exec() == QDialog.Accepted:
+                for r, cb in boxes:
+                    if cb.isChecked():
+                        self._add_row(r)
+                self.save()
+
+        def pick_dest(self):
+            user = os.environ.get("USER", "")
+            start = f"/media/{user}" if os.path.isdir(f"/media/{user}") else \
+                os.path.expanduser("~")
+            d = QFileDialog.getExistingDirectory(self, "保存先（外付け HDD・USB）",
+                                                 self.dest.text() or start)
+            if d:
+                self.dest.setText(d)
+                self.save()
+
+        def save(self):
+            imp = important_cfg()
+            imp.update({"paths": self.paths(), "dest": self.dest.text().strip(),
+                        "auto": self.auto.isChecked()})
+            save_important_cfg(imp)
+
+        def backup_now(self):
+            self.save()
+            dest = self.dest.text().strip()
+            if not self.paths():
+                QMessageBox.information(self, APP_NAME,
+                                        "バックアップするものを追加してください。")
+                return
+            if not dest or not os.path.isdir(dest):
+                QMessageBox.warning(self, APP_NAME,
+                                    "保存先が見つかりません。外付け HDD・USB を挿して、"
+                                    "「選ぶ…」で保存先を選んでください。")
+                return
+            if dest.startswith(os.path.expanduser("~") + "/") or dest == os.path.expanduser("~"):
+                ans = QMessageBox.question(
+                    self, APP_NAME, "保存先がこのパソコンの中です。再インストールで消えてしまいます。"
+                    "\nそれでもよろしいですか？（外付け HDD・USB がおすすめです）")
+                if ans != QMessageBox.Yes:
+                    return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                ok, bad, root = backup_important(dest, self.paths())
+            finally:
+                QApplication.restoreOverrideCursor()
+            msg = (f"✓ {ok} 個をコピーして、中身が元と同じことを確かめました。\n保存先：{root}")
+            if bad:
+                msg += "\n✗ うまくいかなかったもの：\n" + "\n".join(bad)
+            msg += ("\n\n※鍵ファイルは、USB をなくすと他人に使われるおそれがあります。"
+                    "大事に保管し、できれば2か所にバックアップしてください。")
+            self.result.setText(msg)
+            QMessageBox.information(self, APP_NAME, msg)
+
+    class RestoreImportantDialog(QDialog):
+        """バックアップした大事なファイルを、元の場所へ戻す。"""
+        ST = {"same": ("✓ 同じものがあります", "#2e7d32"),
+              "missing": ("ありません（戻します）", "#1565c0"),
+              "differ": ("中身が違います（今のものを残して戻します）", "#e65100"),
+              "broken": ("✗ バックアップが壊れています", "#c62828")}
+
+        def __init__(self, parent, extra=()):
+            super().__init__(parent)
+            self.setWindowTitle("大事なファイルを戻す")
+            v = QVBoxLayout(self)
+            row = QHBoxLayout()
+            row.addWidget(QLabel("バックアップ："))
+            self.combo = QComboBox()
+            for p in find_important_backups(list(extra) + [important_cfg()["dest"]]):
+                self.combo.addItem(p, p)
+            self.combo.currentIndexChanged.connect(self.load)
+            row.addWidget(self.combo, 1)
+            b = QPushButton("選ぶ…")
+            b.clicked.connect(self.pick)
+            row.addWidget(b)
+            v.addLayout(row)
+            self.info = QLabel()
+            self.info.setWordWrap(True)
+            v.addWidget(self.info)
+            self.area = QListWidget()
+            v.addWidget(self.area, 1)
+            bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Close)
+            bb.button(QDialogButtonBox.Ok).setText("チェックしたものを元の場所に戻す")
+            bb.accepted.connect(self.restore)
+            bb.rejected.connect(self.reject)
+            v.addWidget(bb)
+            self.resize(680, 480)
+            self.load()
+
+        def pick(self):
+            d = QFileDialog.getExistingDirectory(
+                self, "「よみがえり大事なファイル_…」のフォルダを選んでください",
+                os.path.expanduser("~"))
+            if d and os.path.isfile(os.path.join(d, "manifest.json")):
+                self.combo.addItem(d, d)
+                self.combo.setCurrentIndex(self.combo.count() - 1)
+            elif d:
+                QMessageBox.warning(self, APP_NAME, "大事なファイルのバックアップではないようです。")
+
+        def load(self):
+            self.area.clear()
+            root = self.combo.currentData()
+            if not root:
+                self.info.setText("バックアップが見つかりません。外付け HDD・USB を挿して、"
+                                  "「選ぶ…」でフォルダを選んでください。")
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                man, status = important_status(root)
+            finally:
+                QApplication.restoreOverrideCursor()
+            self.info.setText(f"{man.get('hostname', '?')} で {man.get('created', '?')} に"
+                              "バックアップしたものです。")
+            for rel, files in status:
+                worst = "same"
+                for _f, st in files:
+                    if st in ("broken",) or (st == "differ" and worst != "broken") or \
+                            (st == "missing" and worst == "same"):
+                        worst = st
+                text, color = self.ST[worst] if files else ("（空）", "#777")
+                it = QListWidgetItem(f"~/{rel}　{len(files)} 個　{text}")
+                it.setData(Qt.UserRole, rel)
+                it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+                it.setCheckState(Qt.Checked if worst in ("missing", "differ") else Qt.Unchecked)
+                it.setForeground(QColor(color))
+                self.area.addItem(it)
+
+        def restore(self):
+            root = self.combo.currentData()
+            rels = [self.area.item(i).data(Qt.UserRole) for i in range(self.area.count())
+                    if self.area.item(i).checkState() == Qt.Checked]
+            if not root or not rels:
+                QMessageBox.information(self, APP_NAME, "戻すものにチェックを入れてください。")
+                return
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                done, kept, bad = restore_important(root, rels)
+            finally:
+                QApplication.restoreOverrideCursor()
+            msg = f"✓ {done} 個を元の場所に戻して、中身を確かめました。"
+            if kept:
+                msg += f"\n中身が違った {kept} 個は、今のものを「〜.yomigaeri-old」として残しました。"
+            if bad:
+                msg += "\n✗ うまくいかなかったもの：\n" + "\n".join(bad)
+            QMessageBox.information(self, APP_NAME, msg)
+            self.load()
+
     class MainWindow(QMainWindow):
         def __init__(self):
             super().__init__()
@@ -2518,6 +3039,7 @@ def run_gui(open_path=None, wizard=False):
             act("定番カタログ", self.open_catalog)
             act("設定とデータを戻す…", self.restore_dialog)
             act("バックアップする個人データ…", self.data_choice_dialog)
+            act("大事なファイル…", lambda: ImportantDialog(self).exec())
             act("自動書き出し…", self.auto_export_dialog)
             act("リストを保存", self.save_list)
             act("お試し（確認だけ）", self.preview)
@@ -3322,11 +3844,20 @@ def main():
                     help="リストを開いた状態で起動する")
     ap.add_argument("--restore", metavar="リスト.json",
                     help="リストを開いて、かんたん復元を始める")
+    ap.add_argument("--backup-important", action="store_true",
+                    help="画面を出さずに、大事なファイルをバックアップする")
     ap.add_argument("--version", action="version",
                     version=f"{APP_NAME} {APP_VERSION}")
     args = ap.parse_args()
     if args.export:
         sys.exit(cli_export(os.path.expanduser(args.export)))
+    if args.backup_important:
+        imp = important_cfg()
+        ok, bad, root = backup_important(imp["dest"])
+        print(f"{ok} 個をバックアップしました: {root}")
+        for b in bad:
+            print(b, file=sys.stderr)
+        sys.exit(1 if bad else 0)
     sys.exit(run_gui(args.restore or args.open, wizard=bool(args.restore)))
 
 

@@ -4,6 +4,7 @@ Ubuntu を再インストールしたあとに、前のパソコンに入れて�
 
 ## できること
 
+- **大事なファイルのバックアップ**：Android アプリの鍵（.jks）や key.properties のように、なくすと取り返しのつかないファイルを外付け HDD・USB メモリにコピーします。「鍵ファイルを探す」でホームフォルダから見つけられます。コピーしたあと中身が元と同じかを確かめ、上書きする前の古い版も残します。再インストール後は「バックアップから戻す…」（かんたん復元の②からも）で元の場所に戻せます
 - **窓シリーズの自動発見**：作者が GitHub に新しいソフトを公開すると、カタログを更新しなくても自動で「窓シリーズ」に並びます
 - **別のディストリへの引っ越し**：Linux Mint・Kubuntu・KDE neon などに入れ直しても戻せます。Snap が使えないときは Flatpak 版に置きかえ、KDE Plasma・Cinnamon・fcitx5 の設定も保存します。前と違うデスクトップでは、使える設定だけを戻します
 - **もじ窓との連携**：かんたん復元の仕上げで、日本語入力の設定を「もじ窓」に任せられます（入っていなければ GitHub から入れて開きます）
@@ -35,7 +36,7 @@ Ubuntu を再インストールしたあとに、前のパソコンに入れて�
 [Releases](https://github.com/kenjiiida-commits/YomigaeriMado/releases) から `yomigaeri-mado_*_all.deb` をダウンロードして、次のコマンドを実行します。
 
 ```
-sudo apt install ./yomigaeri-mado_0.8.1_all.deb
+sudo apt install ./yomigaeri-mado_0.9.0_all.deb
 ```
 
 インストールすると、アプリメニューに「よみがえり窓」が表示されます。
