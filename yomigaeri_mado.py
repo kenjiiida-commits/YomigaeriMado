@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.9.1
+よみがえり窓 (Yomigaeri-mado) v0.10.0
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -27,6 +27,7 @@ Ubuntu の再インストール後に、前のアプリをまとめて入れ直�
  19. もじ窓との連携：復元の仕上げで日本語入力の設定をもじ窓に任せる
  20. 大事なファイル（Android の鍵 .jks など）を外付け HDD・USB に確実にコピーし、
      再インストール後に元の場所へ戻す
+ 21. ホーム画面：「保存する」「元に戻す」「ソフトを探す」の3つと、今の状態の表示
 
 コマンドで使う場合:
   yomigaeri-mado --export フォルダ   リストと復元スクリプトを書き出す（画面なし）
@@ -58,7 +59,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.9.1"
+APP_VERSION = "0.10.0"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -1686,7 +1687,7 @@ def auto_list_name():
     return f"よみがえりリスト_{platform.node()}.json"
 
 
-def cli_export(folder):
+def cli_export(folder, with_important=True):
     """画面なしの書き出し（自動書き出しから呼ばれる）。"""
     cfg = load_config()
     stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1706,7 +1707,7 @@ def cli_export(folder):
         except Exception as e:
             extra = f"設定・データは失敗: {e}"
         imp = important_cfg()
-        if imp["auto"] and imp["paths"] and imp["dest"]:
+        if with_important and imp["auto"] and imp["paths"] and imp["dest"]:
             ok, bad, _r = backup_important(imp["dest"])
             extra += f" / 大事なファイル {ok} 個" + (f"（失敗 {len(bad)}）" if bad else "")
             if bad:
@@ -1731,6 +1732,52 @@ def cli_export(folder):
                    "自動書き出しに失敗しています。保存先の USB を挿すか、"
                    "よみがえり窓の「自動書き出し…」で保存先を確かめてください。")
         return 1
+
+
+def find_lists():
+    """保存したリスト（よみがえりリスト_….json）を、保存先・USB などから探す。新しい順。"""
+    cfg = load_config()
+    user = os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+    places = [cfg.get("auto_export", {}).get("folder", ""), important_cfg(cfg)["dest"],
+              os.path.expanduser("~/ダウンロード"), os.path.expanduser("~/Downloads"),
+              os.path.expanduser("~")]
+    for base in (f"/media/{user}", f"/run/media/{user}"):
+        if os.path.isdir(base):
+            for d in os.listdir(base):
+                p = os.path.join(base, d)
+                places.append(p)
+                try:
+                    places += [os.path.join(p, x) for x in os.listdir(p)
+                               if os.path.isdir(os.path.join(p, x))]
+                except OSError:
+                    pass
+    found = {}
+    for pl in places:
+        if not pl or not os.path.isdir(pl):
+            continue
+        try:
+            names = os.listdir(pl)
+        except OSError:
+            continue
+        for n in names:
+            if n.startswith("よみがえりリスト") and n.endswith(".json") and \
+                    "_設定" not in n:
+                p = os.path.realpath(os.path.join(pl, n))
+                found[p] = os.path.getmtime(p)
+    return sorted(found, key=lambda p: -found[p])
+
+
+def human_ago(iso):
+    try:
+        t = datetime.datetime.fromisoformat(iso)
+    except Exception:
+        return ""
+    d = datetime.datetime.now() - t
+    if d.days >= 1:
+        return f"{d.days} 日前"
+    if d.seconds >= 3600:
+        return f"{d.seconds // 3600} 時間前"
+    return "さっき"
 
 
 # ------------------------------------------------------------ 自動書き出し
@@ -2986,6 +3033,285 @@ def run_gui(open_path=None, wizard=False):
             QMessageBox.information(self, APP_NAME, msg)
             self.load()
 
+    class SaveDialog(QDialog):
+        """今のパソコンを保存する（リスト・設定・データ・大事なファイルをまとめて）。"""
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.setWindowTitle("今のパソコンを保存する")
+            cfg = load_config()
+            auto = cfg.get("auto_export", {})
+            imp = important_cfg(cfg)
+            v = QVBoxLayout(self)
+            head = QLabel("<h3>💾 今のパソコンを保存する</h3>"
+                          "入れているアプリ、デスクトップの設定、個人データ、ブックマーク、"
+                          "大事なファイル（鍵など）を、まとめて保存します。<br>"
+                          "保存先は、外付け HDD や USB メモリがおすすめです。")
+            head.setWordWrap(True)
+            v.addWidget(head)
+            row = QHBoxLayout()
+            row.addWidget(QLabel("保存先："))
+            self.folder = QLineEdit(auto.get("folder") or imp["dest"])
+            self.folder.setPlaceholderText("例：/media/iida/USB メモリの名前")
+            b = QPushButton("選ぶ…")
+            b.clicked.connect(self.pick)
+            row.addWidget(self.folder, 1)
+            row.addWidget(b)
+            v.addLayout(row)
+            v.addWidget(QLabel("<b>保存するもの</b>"))
+            self.c_list = QCheckBox("アプリの一覧・デスクトップの設定・個人データ・ブックマーク")
+            self.c_list.setChecked(True)
+            self.c_list.setEnabled(False)
+            v.addWidget(self.c_list)
+            r2 = QHBoxLayout()
+            self.c_imp = QCheckBox()
+            self.c_imp.setChecked(bool(imp["paths"]))
+            self.update_imp_label()
+            b_imp = QPushButton("選ぶ…")
+            b_imp.clicked.connect(self.edit_imp)
+            r2.addWidget(self.c_imp, 1)
+            r2.addWidget(b_imp)
+            v.addLayout(r2)
+            b_data = QPushButton("保存する個人データを選ぶ…")
+            b_data.clicked.connect(lambda: DataChoiceDialog(self).exec())
+            v.addWidget(b_data, 0, Qt.AlignLeft)
+            v.addWidget(QLabel("<b>自動で保存</b>"))
+            r3 = QHBoxLayout()
+            self.c_auto = QCheckBox("保存先がつながっていれば、自動で保存する")
+            self.c_auto.setChecked(auto.get("enabled", False))
+            self.period = QComboBox()
+            self.period.addItem("毎週", "weekly")
+            self.period.addItem("毎日", "daily")
+            self.period.setCurrentIndex(1 if auto.get("period") == "daily" else 0)
+            r3.addWidget(self.c_auto)
+            r3.addWidget(self.period)
+            r3.addStretch(1)
+            v.addLayout(r3)
+            self.result = QLabel()
+            self.result.setWordWrap(True)
+            self.result.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            v.addWidget(self.result)
+            v.addStretch(1)
+            r4 = QHBoxLayout()
+            self.b_save = QPushButton("💾 保存する")
+            self.b_save.setStyleSheet("font-weight: bold; padding: 8px 20px; font-size: 15px;")
+            self.b_save.clicked.connect(self.save)
+            b_close = QPushButton("閉じる")
+            b_close.clicked.connect(self.accept)
+            r4.addWidget(self.b_save)
+            r4.addStretch(1)
+            r4.addWidget(b_close)
+            v.addLayout(r4)
+            self.resize(600, 480)
+
+        def update_imp_label(self):
+            n = len(important_cfg()["paths"])
+            self.c_imp.setText(f"大事なファイル（鍵など） {n} 個" if n else
+                               "大事なファイル（鍵など）　※まだ選ばれていません")
+            self.c_imp.setEnabled(bool(n))
+            if not n:
+                self.c_imp.setChecked(False)
+
+        def edit_imp(self):
+            ImportantDialog(self).exec()
+            self.update_imp_label()
+            if important_cfg()["paths"]:
+                self.c_imp.setChecked(True)
+
+        def pick(self):
+            user = os.environ.get("USER", "")
+            start = self.folder.text() or (f"/media/{user}" if os.path.isdir(
+                f"/media/{user}") else os.path.expanduser("~"))
+            d = QFileDialog.getExistingDirectory(self, "保存先（外付け HDD・USB）", start)
+            if d:
+                self.folder.setText(d)
+
+        def save(self):
+            folder = self.folder.text().strip()
+            if not folder or not os.path.isdir(folder):
+                QMessageBox.warning(self, APP_NAME,
+                                    "保存先が見つかりません。外付け HDD・USB を挿して、"
+                                    "「選ぶ…」で保存先を選んでください。")
+                return
+            home = os.path.expanduser("~")
+            if folder == home or folder.startswith(home + "/"):
+                ans = QMessageBox.question(
+                    self, APP_NAME, "保存先がこのパソコンの中です。再インストールで消えてしまいます。\n"
+                    "それでもよろしいですか？（外付け HDD・USB がおすすめです）")
+                if ans != QMessageBox.Yes:
+                    return
+            self.b_save.setEnabled(False)
+            self.result.setText("保存しています…")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            QApplication.processEvents()
+            lines = []
+            try:
+                rc = cli_export(folder, with_important=False)
+                last = load_config().get("last_export", "")
+                lines.append(("✓ " if rc == 0 else "✗ ") + last)
+                if self.c_imp.isChecked():
+                    imp = important_cfg()
+                    imp["dest"] = folder
+                    save_important_cfg(imp)
+                    ok, bad, _root = backup_important(folder)
+                    lines.append(f"{'✓' if not bad else '✗'} 大事なファイル {ok} 個"
+                                 "（中身が元と同じことを確かめました）" if not bad else
+                                 f"✗ 大事なファイル：" + "　".join(bad))
+                # 自動保存の設定
+                on = self.c_auto.isChecked()
+                cfg = load_config()
+                old = cfg.get("auto_export", {})
+                if on or old.get("enabled"):
+                    okk, msg = set_auto_export(on, folder, self.period.currentData())
+                    if not okk:
+                        lines.append("✗ " + msg)
+                    cfg = load_config()
+                    cfg["auto_export"] = {"enabled": on, "folder": folder,
+                                          "period": self.period.currentData()}
+                    save_config(cfg)
+                    lines.append(("✓ 自動で保存：" + self.period.currentText())
+                                 if on else "自動で保存：オフ")
+                else:
+                    cfg["auto_export"] = dict(old, folder=folder)
+                    save_config(cfg)
+            finally:
+                QApplication.restoreOverrideCursor()
+                self.b_save.setEnabled(True)
+            self.result.setText("<br>".join(lines) +
+                                f"<br>保存先：{folder}<br>再インストールのあとは、"
+                                "ホーム画面の「🔄 元に戻す」から戻せます。")
+
+    class HomePage(QWidget):
+        """ホーム画面：3つの大きなボタンと、今の状態。"""
+        def __init__(self, win):
+            super().__init__()
+            self.win = win
+            v = QVBoxLayout(self)
+            v.setContentsMargins(30, 20, 30, 20)
+            title = QLabel(f"<h1>🪟 {APP_NAME}</h1>"
+                           "Ubuntu を入れ直しても、すぐに元どおり。")
+            v.addWidget(title)
+            self.status = QLabel()
+            self.status.setWordWrap(True)
+            self.status.setTextFormat(Qt.RichText)
+            self.status.setStyleSheet("QLabel { background: palette(base);"
+                                      " border: 1px solid palette(mid); border-radius: 8px;"
+                                      " padding: 10px 14px; font-size: 14px; }")
+            v.addWidget(self.status)
+            v.addSpacing(10)
+            for icon, title_, sub, slot in (
+                    ("💾", "今のパソコンを保存する", "ふだんはこれ。アプリ・設定・データ・大事な鍵をまとめて保存",
+                     self.do_save),
+                    ("🔄", "元に戻す", "Ubuntu を入れ直したあとに。案内どおりに進めるだけ",
+                     self.do_restore),
+                    ("🛒", "ソフトを探して入れる", "定番ソフトと窓シリーズを、選んでまとめて入れる",
+                     self.do_catalog)):
+                b = QPushButton(f"{icon}  {title_}\n      {sub}")
+                b.setMinimumHeight(78)
+                b.setCursor(Qt.PointingHandCursor)
+                b.setStyleSheet("QPushButton { text-align: left; padding: 10px 18px;"
+                                " font-size: 17px; border-radius: 10px;"
+                                " border: 1px solid palette(mid); background: palette(base); }"
+                                "QPushButton:hover { border: 2px solid palette(highlight); }")
+                b.clicked.connect(slot)
+                v.addWidget(b)
+            v.addStretch(1)
+            row = QHBoxLayout()
+            adv = QPushButton("⚙ くわしい操作（今までの画面）")
+            adv.setFlat(True)
+            adv.setCursor(Qt.PointingHandCursor)
+            adv.clicked.connect(win.go_advanced)
+            row.addWidget(adv)
+            row.addStretch(1)
+            v.addLayout(row)
+            self.refresh()
+
+        def refresh(self):
+            cfg = load_config()
+            auto = cfg.get("auto_export", {})
+            imp = important_cfg(cfg)
+            ok_c, warn_c = "#2e7d32", "#c62828"
+            lines = []
+            last = cfg.get("last_success")
+            days = stale_days(cfg)
+            limit = int(cfg.get("notify_days", DEFAULT_NOTIFY_DAYS))
+            if not last:
+                lines.append(f"<span style='color:{warn_c}'>⚠ まだ一度も保存していません。"
+                             "「💾 今のパソコンを保存する」から始めましょう</span>")
+            elif days is not None and days >= limit:
+                lines.append(f"<span style='color:{warn_c}'>⚠ 最後に保存したのは "
+                             f"{human_ago(last)}です。保存しなおしましょう</span>")
+            else:
+                lines.append(f"<span style='color:{ok_c}'>✓ 最後に保存したのは "
+                             f"{human_ago(last)}</span>")
+            folder = auto.get("folder", "")
+            if folder:
+                if os.path.isdir(folder):
+                    lines.append(f"<span style='color:{ok_c}'>✓ 保存先がつながっています</span>"
+                                 f"　<small>{folder}</small>")
+                else:
+                    lines.append(f"<span style='color:{warn_c}'>⚠ 保存先が見つかりません。"
+                                 f"USB や外付け HDD を挿してください</span>　<small>{folder}</small>")
+            if auto.get("enabled"):
+                per = "毎日" if auto.get("period") == "daily" else "毎週"
+                lines.append(f"<span style='color:{ok_c}'>✓ 自動で保存：{per}</span>")
+            else:
+                lines.append("・自動で保存：オフ")
+            if imp["paths"]:
+                lines.append(f"<span style='color:{ok_c}'>✓ 大事なファイル {len(imp['paths'])} 個を"
+                             f"守っています</span>　<small>前回 {imp['last'] or 'まだ'}</small>")
+            else:
+                lines.append("・大事なファイル（鍵など）：まだ選ばれていません")
+            self.status.setText("<br>".join(lines))
+
+        def do_save(self):
+            SaveDialog(self.win).exec()
+            self.refresh()
+
+        def do_restore(self):
+            lists = find_lists()
+            path = ""
+            if lists:
+                d = QDialog(self)
+                d.setWindowTitle("元に戻す")
+                dv = QVBoxLayout(d)
+                dv.addWidget(QLabel("<h3>🔄 どのリストから戻しますか？</h3>"
+                                    "見つかった保存（新しい順）です。"))
+                lw = QListWidget()
+                for p in lists:
+                    t = datetime.datetime.fromtimestamp(os.path.getmtime(p))
+                    it = QListWidgetItem(f"{t:%Y-%m-%d %H:%M}　{os.path.basename(p)}\n　{os.path.dirname(p)}")
+                    it.setData(Qt.UserRole, p)
+                    lw.addItem(it)
+                lw.setCurrentRow(0)
+                dv.addWidget(lw, 1)
+                bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+                bb.button(QDialogButtonBox.Ok).setText("これで戻す")
+                other = bb.addButton("ほかの場所から選ぶ…", QDialogButtonBox.ActionRole)
+                chosen = {}
+                other.clicked.connect(lambda: (chosen.update(other=True), d.accept()))
+                bb.accepted.connect(d.accept)
+                bb.rejected.connect(d.reject)
+                lw.itemDoubleClicked.connect(lambda _i: d.accept())
+                dv.addWidget(bb)
+                d.resize(560, 360)
+                if d.exec() != QDialog.Accepted:
+                    return
+                if not chosen.get("other") and lw.currentItem():
+                    path = lw.currentItem().data(Qt.UserRole)
+            if not path:
+                path, _ = QFileDialog.getOpenFileName(
+                    self, "保存したリスト（よみがえりリスト_….json）を選んでください",
+                    os.path.expanduser("~"), "よみがえりリスト (*.json)")
+            if not path:
+                return
+            self.win.open_list(path)
+            if self.win.list_path:
+                self.win.start_wizard()
+
+        def do_catalog(self):
+            self.win.go_advanced()
+            self.win.open_catalog()
+
     class MainWindow(QMainWindow):
         def __init__(self):
             super().__init__()
@@ -3039,6 +3365,7 @@ def run_gui(open_path=None, wizard=False):
                 self.acts.append(a)
                 return a
 
+            act("🏠 ホーム", self.go_home)
             act("かんたん復元（おすすめ）", self.wizard_action)
             act("① 今のアプリを書き出す", self.export_list)
             act("② リストを開く", self.open_list_dialog)
@@ -3127,10 +3454,28 @@ def run_gui(open_path=None, wizard=False):
             self.progress.setMaximum(1)
             self.progress.setValue(0)
             v.addWidget(self.progress)
-            self.setCentralWidget(central)
+            self.adv = central
+            self.toolbars = [tb1, tb2]
+            self.home = HomePage(self)
+            self.pages = QStackedWidget()
+            self.pages.addWidget(self.home)
+            self.pages.addWidget(self.adv)
+            self.setCentralWidget(self.pages)
+            self.go_home()
 
         def _set_info(self, text):
             self.info.setText(text)
+
+        def go_home(self):
+            self.pages.setCurrentWidget(self.home)
+            for tb in self.toolbars:
+                tb.hide()
+            self.home.refresh()
+
+        def go_advanced(self):
+            self.pages.setCurrentWidget(self.adv)
+            for tb in self.toolbars:
+                tb.show()
 
         def _busy(self, busy):
             for a in self.acts:
@@ -3470,6 +3815,7 @@ def run_gui(open_path=None, wizard=False):
                                      f"リストを読み込めませんでした。\n{e}")
                 return
             items, conv, bad = adapt_for_system(items)
+            self.go_advanced()
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
                 self.fill_table(items, "list")
