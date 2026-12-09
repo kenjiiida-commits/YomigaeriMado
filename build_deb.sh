@@ -1,11 +1,11 @@
 #!/bin/bash
 # よみがえり窓 の DEB パッケージを作る
 #   使い方:  bash build_deb.sh
-#   できたら: sudo apt install ./yomigaeri-mado_0.9.0_all.deb
+#   できたら: sudo apt install ./yomigaeri-mado_0.9.1_all.deb
 set -e
 cd "$(dirname "$0")"
 
-VER=0.9.0
+VER=0.9.1
 PKG=yomigaeri-mado
 ROOT=build/${PKG}_${VER}_all
 

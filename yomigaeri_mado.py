@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-よみがえり窓 (Yomigaeri-mado) v0.9.0
+よみがえり窓 (Yomigaeri-mado) v0.9.1
 Ubuntu の再インストール後に、前のアプリをまとめて入れ直すためのソフト。
 
   1. 今のパソコンに入っているアプリ（Snap / apt / Flatpak）をリストに書き出す
@@ -58,7 +58,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.9.1"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -1367,7 +1367,11 @@ KEY_NAMES = ("key.properties",)
 SCAN_SKIP = {".cache", "node_modules", ".gradle", "build", ".dart_tool",
              ".pub-cache", "snap", ".git", ".venv", "venv", "__pycache__",
              ".var", ".mozilla", ".android", ".local", ".npm", ".cargo",
-             ".rustup", ".steam", "Trash", ".thumbnails", "flutter"}
+             ".rustup", ".steam", "Trash", ".thumbnails", "flutter",
+             "Sdk", "Android"}   # Android SDK の中の見本の鍵は外す
+# 隠しフォルダにあって、探す対象から外れているが大事な鍵
+# （Flutter の初期設定では、リリース版もこのデバッグ用の鍵で署名される）
+SPECIAL_KEYS = [".android/debug.keystore"]
 SENSITIVE_HINT = (".jks", ".keystore", ".p12", ".pfx", "key.properties",
                   ".ssh", ".gnupg", ".pem", ".key")
 
@@ -1411,6 +1415,9 @@ def scan_key_files(limit_sec=30):
                     found.append(os.path.relpath(p, home))
         if datetime.datetime.now().timestamp() - start > limit_sec:
             break
+    for rel in SPECIAL_KEYS:
+        if os.path.isfile(os.path.join(home, rel)) and rel not in found:
+            found.append(rel)
     return sorted(found)
 
 
@@ -2823,7 +2830,9 @@ def run_gui(open_path=None, wizard=False):
             dv.addWidget(QLabel("バックアップに加えるものにチェックを入れてください。"))
             boxes = []
             for r in found:
-                cb = QCheckBox("~/" + r)
+                note = ("　← デバッグ用の鍵。Flutter の初期設定ではリリース版もこれで署名されます"
+                        if r == ".android/debug.keystore" else "")
+                cb = QCheckBox("~/" + r + note)
                 cb.setChecked(True)
                 boxes.append((r, cb))
                 dv.addWidget(cb)
