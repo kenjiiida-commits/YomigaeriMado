@@ -1,11 +1,11 @@
 #!/bin/bash
 # よみがえり窓 の DEB パッケージを作る
 #   使い方:  bash build_deb.sh
-#   できたら: sudo apt install ./yomigaeri-mado_0.10.0_all.deb
+#   できたら: sudo apt install ./yomigaeri-mado_0.11.0_all.deb
 set -e
 cd "$(dirname "$0")"
 
-VER=0.10.0
+VER=0.11.0
 PKG=yomigaeri-mado
 ROOT=build/${PKG}_${VER}_all
 
@@ -42,7 +42,8 @@ Version: $VER
 Section: admin
 Priority: optional
 Architecture: all
-Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, pkexec | policykit-1
+Depends: python3, python3-pyside6.qtwidgets, python3-pyside6.qtgui, python3-pyside6.qtcore, pkexec | policykit-1, gnupg
+Recommends: libsecret-tools
 Maintainer: Kenji Iida <kenjiiida-commits@users.noreply.github.com>
 Homepage: https://github.com/kenjiiida-commits/YomigaeriMado
 Description: Reinstall your apps after a fresh Ubuntu install
