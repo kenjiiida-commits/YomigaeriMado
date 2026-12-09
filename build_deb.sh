@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 
-VER=0.11.0
+VER=0.11.1
 PKG=yomigaeri-mado
 ROOT=build/${PKG}_${VER}_all
 

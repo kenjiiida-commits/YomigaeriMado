@@ -53,7 +53,7 @@ Ubuntu を再インストールしたあとに、前のパソコンに入れて�
 [Releases](https://github.com/kenjiiida-commits/YomigaeriMado/releases) から `yomigaeri-mado_*_all.deb` をダウンロードして、次のコマンドを実行します。
 
 ```
-sudo apt install ./yomigaeri-mado_0.11.0_all.deb
+sudo apt install ./yomigaeri-mado_0.11.1_all.deb
 ```
 
 インストールすると、アプリメニューに「よみがえり窓」が表示されます。

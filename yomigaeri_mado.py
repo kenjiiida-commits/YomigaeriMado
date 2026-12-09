@@ -63,7 +63,7 @@ from concurrent.futures import ThreadPoolExecutor
 from html import escape as html_escape
 
 APP_NAME = "よみがえり窓"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.11.1"
 LIST_FORMAT = 1
 HOME_REPO = "kenjiiida-commits/YomigaeriMado"
 
@@ -1754,9 +1754,33 @@ RESTORE_TEMPLATE = r'''#!/bin/bash
 #     bash よみがえり.sh
 # と実行すると、よみがえり窓をインストールして、
 # 同じフォルダのリスト「@LIST@」を開きます。
+# 使い方:  bash よみがえり.sh --help
+#（くわしくは「よみがえり.sh の使い方.txt」）
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 LIST="$DIR/@LIST@"
+
+if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+  cat <<'HELP'
+よみがえり.sh の使い方
+
+  このフォルダで端末を開いて（何もない所を右クリック →「端末で開く」）
+      bash よみがえり.sh
+  と打って Enter。パスワードを聞かれたら Ubuntu のログインパスワードを入れます。
+  よみがえり窓が入って開くので、あとは画面の案内に沿って進めます。
+
+  ・インターネットにつながっている必要があります。
+  ・フォルダごと使ってください（リストと同じ場所に置いたまま）。
+  ・鍵などの大事なファイルは、よみがえり窓の案内の中から戻します。
+  くわしくは同じフォルダの「よみがえり.sh の使い方.txt」を見てください。
+HELP
+  exit 0
+fi
+
+echo "=== よみがえり窓 復元スクリプト ==="
+echo "リスト: @LIST@"
+echo "（使い方の説明は  bash よみがえり.sh --help  で見られます）"
+echo
 
 if [ ! -f "$LIST" ]; then
   echo "リストが見つかりません: $LIST"
@@ -1797,6 +1821,67 @@ echo "よみがえり窓を開きました。画面の案内に沿って進め�
 '''
 
 
+USAGE_NAME = "よみがえり.sh の使い方.txt"
+USAGE_TEXT = """よみがえり.sh の使い方
+======================
+
+これは、Ubuntu を入れ直したあとに、アプリや設定を元に戻すためのファイルです。
+よみがえり窓がまだ入っていなくても、これ1つで始められます。
+
+■ 用意するもの
+  ・このフォルダ（USB メモリや外付け HDD に入ったまま でかまいません）
+  ・インターネットにつながったパソコン
+  ・Ubuntu のログインパスワード
+
+■ 手順
+  1. USB メモリなどをパソコンにさします。
+  2. 「ファイル」を開いて、このフォルダ（よみがえり.sh がある所）を開きます。
+  3. フォルダの何もない所を右クリックして「端末で開く」を選びます。
+     黒い画面（端末）が出てきます。
+  4. 次のように打って Enter キーを押します。
+
+         bash よみがえり.sh
+
+     ※ 日本語入力がまだ使えないときは、bash と打ってスペースを1つ入れ、
+       よみがえり.sh のファイルを端末の画面へドラッグ＆ドロップします。
+       名前が自動で入るので、そのまま Enter キーを押します。
+  5. 「パスワード」と出たら、Ubuntu のログインパスワードを打って Enter。
+     打っても画面には何も出ませんが、ちゃんと入っています。
+  6. よみがえり窓が自動で入って、画面が開きます。
+     あとは画面の案内（一本道）に沿って進めるだけです。
+
+■ よみがえり窓がもう入っているとき
+  ダウンロードはせず、すぐにこのフォルダのリストを開きます。
+  よみがえり窓を起動して「元に戻す」を押しても同じです。
+
+■ うまくいかないとき
+  ・「ダウンロードに失敗しました」
+      → インターネットにつながっているか確かめて、もう一度実行します。
+  ・「リストが見つかりません」
+      → よみがえり.sh だけを別の場所にコピーしていませんか。
+        フォルダごと使ってください。
+  ・「端末で開く」が見つからない
+      → 端末（Ctrl + Alt + T）を開いて、cd と打ってスペースを入れ、
+        このフォルダを端末へドラッグ＆ドロップして Enter。
+        そのあと手順 4 からやります。
+  ・使い方を忘れたら、端末で  bash よみがえり.sh --help  と打つと
+    この説明の要点が出ます。
+
+■ 大事なファイル（鍵）について
+  よみがえり.sh では鍵は戻しません。よみがえり窓が開いたら、
+  案内の途中にある「🔑 大事なファイル（鍵など）も戻す…」から戻します。
+"""
+
+
+def write_usage_file(folder):
+    """よみがえり.sh の使い方メモをフォルダに置く。"""
+    try:
+        with open(os.path.join(folder, USAGE_NAME), "w", encoding="utf-8") as f:
+            f.write(USAGE_TEXT)
+    except Exception:
+        pass
+
+
 def write_restore_script(folder, list_name):
     path = os.path.join(folder, RESTORE_SCRIPT)
     text = (RESTORE_TEMPLATE
@@ -1810,6 +1895,7 @@ def write_restore_script(folder, list_name):
         os.chmod(path, 0o755)
     except Exception:
         pass   # USB メモリ（FAT）などでは実行属性を付けられない
+    write_usage_file(folder)
     return path
 
 
@@ -2120,7 +2206,8 @@ def make_set(parent, name, desktop=True, repos=True):
                 "個人データ・ブックマーク・大事なファイル（鍵）は入っていません。\n\n"
                 "そろえたいパソコンで、このフォルダを開いて\n"
                 f"    bash {RESTORE_SCRIPT}\n"
-                "と実行すると、よみがえり窓が入って、このセットが開きます。\n")
+                "と実行すると、よみがえり窓が入って、このセットが開きます。\n"
+                f"くわしい手順は「{USAGE_NAME}」を見てください。\n")
     return folder, path, len(items)
 
 
@@ -3790,6 +3877,30 @@ def run_gui(open_path=None, wizard=False):
                 "3. よみがえり窓が入って、かんたん復元が始まります<br>"
                 "（よみがえり窓が入っていれば、ホーム画面の「🔄 元に戻す」からも選べます）")
 
+    class UsageDialog(QDialog):
+        """よみがえり.sh の使い方を見せる。"""
+        def __init__(self, parent):
+            super().__init__(parent)
+            self.setWindowTitle("よみがえり.sh の使い方")
+            self.resize(640, 600)
+            v = QVBoxLayout(self)
+            t = QPlainTextEdit(USAGE_TEXT)
+            t.setReadOnly(True)
+            f = t.font(); f.setPointSize(f.pointSize() + 1); t.setFont(f)
+            v.addWidget(t)
+            v.addWidget(QLabel("この説明は、保存先のフォルダにも"
+                               f"「{USAGE_NAME}」として入っています。"))
+            row = QHBoxLayout()
+            cp = QPushButton("コマンドをコピー（bash よみがえり.sh）")
+            cp.clicked.connect(lambda: QApplication.clipboard()
+                               .setText(f"bash {RESTORE_SCRIPT}"))
+            row.addWidget(cp)
+            row.addStretch(1)
+            ok = QPushButton("閉じる")
+            ok.clicked.connect(self.accept)
+            row.addWidget(ok)
+            v.addLayout(row)
+
     class HomePage(QWidget):
         """ホーム画面：3つの大きなボタンと、今の状態。"""
         def __init__(self, win):
@@ -3828,7 +3939,8 @@ def run_gui(open_path=None, wizard=False):
             row = QHBoxLayout()
             for text, slot in (("🩺 保存の健康診断", lambda: (HealthDialog(self.win).exec(),
                                                           self.refresh())),
-                               ("🖥 もう1台を同じ環境に", lambda: SetDialog(self.win).exec())):
+                               ("🖥 もう1台を同じ環境に", lambda: SetDialog(self.win).exec()),
+                               ("❓ よみがえり.sh の使い方", lambda: UsageDialog(self.win).exec())):
                 bb = QPushButton(text)
                 bb.setCursor(Qt.PointingHandCursor)
                 bb.setStyleSheet("QPushButton { padding: 6px 14px; font-size: 14px; }")
